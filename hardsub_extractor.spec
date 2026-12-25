@@ -1,0 +1,108 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller spec for standalone Windows x64 HardSubExtractor.exe."""
+
+import os
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
+
+block_cipher = None
+
+project_dir = os.path.abspath(SPECPATH)
+src_dir = os.path.join(project_dir, "src")
+
+datas = [
+    (os.path.join(project_dir, "locales"), "locales"),
+]
+datas += collect_data_files("rapidocr_onnxruntime")
+datas += collect_data_files("opencc")
+datas += collect_data_files("onnxruntime")
+
+binaries = []
+binaries += collect_dynamic_libs("onnxruntime")
+
+hiddenimports = [
+    "hardsub_extractor",
+    "hardsub_extractor.gui.app",
+    "hardsub_extractor.gui.roi_canvas",
+    "hardsub_extractor.i18n",
+    "hardsub_extractor.models",
+    "hardsub_extractor.ocr_engine",
+    "hardsub_extractor.pipeline",
+    "hardsub_extractor.postprocess",
+    "hardsub_extractor.preprocessing",
+    "hardsub_extractor.exporters",
+    "rapidocr_onnxruntime",
+    "onnxruntime",
+    "onnxruntime.capi._pybind_state",
+    "opencc",
+    "rapidfuzz",
+    "cv2",
+    "PIL",
+    "PIL.Image",
+    "yaml",
+    "pyclipper",
+    "shapely",
+]
+
+excludes = [
+    "tkinter",
+    "_tkinter",
+    "matplotlib",
+    "scipy",
+    "pandas",
+    "PySide6.QtWebEngineCore",
+    "PySide6.QtWebEngineWidgets",
+    "PySide6.QtWebEngineQuick",
+    "PySide6.QtQml",
+    "PySide6.QtQuick",
+    "PySide6.QtQuickWidgets",
+    "PySide6.QtSql",
+    "PySide6.QtMultimedia",
+    "PySide6.QtMultimediaWidgets",
+    "PySide6.Qt3DCore",
+    "PySide6.Qt3DRender",
+    "PySide6.QtDesigner",
+    "PySide6.QtTest",
+    "PySide6.QtHelp",
+    "PySide6.QtCharts",
+    "PySide6.QtBluetooth",
+    "PySide6.QtNfc",
+    "PySide6.QtPositioning",
+    "PySide6.QtSensors",
+    "PySide6.QtSerialPort",
+]
+
+a = Analysis(
+    [os.path.join(project_dir, "run.py")],
+    pathex=[src_dir],
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=excludes,
+    noarchive=False,
+)
+
+pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.datas,
+    [],
+    name="HardSubExtractor",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    runtime_tmpdir=None,
+    console=False,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+)

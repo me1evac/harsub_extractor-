@@ -1,0 +1,181 @@
+"""Core data models for HardSub Extractor."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from enum import Enum
+from typing import Any
+
+
+class ReviewStatus(str, Enum):
+    """Verification state of an extracted subtitle segment."""
+
+    VERIFIED = "verified"
+    NEEDS_REVIEW = "needs_review"
+    APPROVED = "approved"
+    IGNORED = "ignored"
+
+
+class ScriptMode(str, Enum):
+    """Chinese script handling mode after OCR."""
+
+    AUTO = "auto"  # Keep RapidOCR output as-is
+    SIMPLIFIED = "simplified"  # Convert Traditional -> Simplified (OpenCC t2s)
+    TRADITIONAL = "traditional"  # Convert Simplified -> Traditional (OpenCC s2t)
+
+
+@dataclass
+class ROIRect:
+    """Normalized region of interest (0.0 .. 1.0) relative to video frame dimensions.
+
+    Storing normalized coordinates keeps the ROI accurate even if the preview canvas
+    is resized or the video resolution changes.
+    """
+
+    x: float = 0.08
+    y: float = 0.78
+    w: float = 0.84
+    h: float = 0.16
+
+    def clamped(self) -> ROIRect:
+        x = max(0.0, min(1.0, self.x))
+        y = max(0.0, min(1.0, self.y))
+        w = max(0.02, min(1.0 - x, self.w))
+        h = max(0.02, min(1.0 - y, self.h))
+        return ROIRect(x=x, y=y, w=w, h=h)
+
+    def to_pixels(self, frame_w: int, frame_h: int) -> tuple[int, int, int, int]:
+        """Return (x1, y1, x2, y2) clamped pixel bounds."""
+        r = self.clamped()
+        x1 = int(round(r.x * frame_w))
+        y1 = int(round(r.y * frame_h))
+        x2 = int(round((r.x + r.w) * frame_w))
+        y2 = int(round((r.y + r.h) * frame_h))
+        x1 = max(0, min(frame_w - 2, x1))
+        y1 = max(0, min(frame_h - 2, y1))
+        x2 = max(x1 + 2, min(frame_w, x2))
+        y2 = max(y1 + 2, min(frame_h, y2))
+        return x1, y1, x2, y2
+
+    def to_dict(self) -> dict[str, float]:
+        return asdict(self.clamped())
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ROIRect:
+        return cls(
+            x=float(data.get("x", 0.08)),
+            y=float(data.get("y", 0.78)),
+            w=float(data.get("w", 0.84)),
+            h=float(data.get("h", 0.16)),
+        ).clamped()
+
+
+@dataclass
+class ExtractionConfig:
+    """User-configurable extraction parameters tuned for low-end CPUs."""
+
+    sample_fps: float = 2.0
+    change_threshold: float = 3.5  # Mean abs grayscale diff (0-255) to trigger OCR
+    similarity_threshold: float = 84.0  # RapidFuzz ratio (0-100) to merge consecutive texts
+    ambiguous_similarity_low: float = 60.0  # Flag merge ambiguity in [low, similarity_threshold)
+    confidence_threshold: float = 0.80  # >= 0.80 -> auto APPROVED; below -> NEEDS_REVIEW
+    min_duration_ms: int = 350  # Shorter segments -> NEEDS_REVIEW
+    target_roi_height: int = 128  # Downscale huge ROIs to speed up CPU OCR (0 = disable)
+    enhance_contrast: bool = False  # Optional CLAHE + sharpening for faint/outlined subs
+    binarize: bool = False  # Optional adaptive threshold for stylized subs
+    script_mode: ScriptMode = ScriptMode.AUTO
+    custom_rec_model_path: str = ""  # Optional path to custom ONNX rec model (e.g. cht)
+    custom_rec_keys_path: str = ""  # Optional path to custom dict keys txt
+    start_sec: float = 0.0
+    end_sec: float | None = None  # None = until end of video
+    roi: ROIRect = field(default_factory=ROIRect)
+    save_thumbnails: bool = True  # Save small JPEG crops only for flagged rows
+    refine_timestamps: bool = True  # Binary-search exact ±1-frame boundaries (0 extra OCR)
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["script_mode"] = self.script_mode.value
+        d["roi"] = self.roi.to_dict()
+        return d
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ExtractionConfig:
+        raw = dict(data)
+        if "roi" in raw and isinstance(raw["roi"], dict):
+            raw["roi"] = ROIRect.from_dict(raw["roi"])
+        if "script_mode" in raw and isinstance(raw["script_mode"], str):
+            raw["script_mode"] = ScriptMode(raw["script_mode"])
+        return cls(**raw)
+
+
+@dataclass
+class RawDetection:
+    """Single OCR detection sampled at a video timestamp."""
+
+    timestamp_ms: int
+    text: str
+    confidence: float
+    thumbnail_path: str | None = None
+    end_timestamp_ms: int | None = None
+
+
+@dataclass
+class SubtitleSegment:
+    """Merged subtitle event ready for review and export."""
+
+    index: int
+    start_ms: int
+    end_ms: int
+    text: str
+    confidence: float
+    status: ReviewStatus = ReviewStatus.VERIFIED
+    reasons: list[str] = field(default_factory=list)
+    thumbnail_path: str | None = None
+    ocr_count: int = 1
+
+    @property
+    def duration_ms(self) -> int:
+        return max(0, self.end_ms - self.start_ms)
+
+    @property
+    def needs_review(self) -> bool:
+        return self.status == ReviewStatus.NEEDS_REVIEW
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["status"] = self.status.value
+        return d
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SubtitleSegment:
+        return cls(
+            index=int(data["index"]),
+            start_ms=int(data["start_ms"]),
+            end_ms=int(data["end_ms"]),
+            text=str(data["text"]),
+            confidence=float(data.get("confidence", 1.0)),
+            status=ReviewStatus(data.get("status", ReviewStatus.VERIFIED.value)),
+            reasons=list(data.get("reasons", [])),
+            thumbnail_path=data.get("thumbnail_path"),
+            ocr_count=int(data.get("ocr_count", 1)),
+        )
+
+
+@dataclass
+class ExtractionStats:
+    """Live telemetry for UI progress display."""
+
+    total_duration_ms: int = 0
+    current_ms: int = 0
+    sampled_frames: int = 0
+    ocr_calls: int = 0
+    skipped_unchanged: int = 0
+    segments_found: int = 0
+    flagged_count: int = 0
+    elapsed_sec: float = 0.0
+
+    @property
+    def skip_rate_pct(self) -> float:
+        if self.sampled_frames == 0:
+            return 0.0
+        return (self.skipped_unchanged / self.sampled_frames) * 100.0
