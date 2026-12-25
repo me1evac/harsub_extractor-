@@ -1,14 +1,14 @@
-"""PySide6 application for HardSub Extractor.
+"""PySide6 application matching the exact 3-screen Hardsub Extractor mockup.
 
-Features:
-- Editable JSON localization (`<project>/locales/en.json`, `vi.json`).
-- Dark / Light mode switcher inspired by SubtitleKit's slate & emerald aesthetic.
-- Confidence >= 0.80 is auto-approved (no "Verified" status); Approve buttons
-  disable automatically when nothing needs approval.
+Screens:
+1. Extract subtitles (Video preview + Extraction setup)
+2. Review subtitles (Subtitles table + Subtitle inspector + Export dropdown)
+3. Settings popover (Appearance Dark/Light segmented pill + Interface language dropdown)
 """
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -16,21 +16,12 @@ import sys
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import (
-    QEasingCurve,
-    QPointF,
-    QPropertyAnimation,
-    QRectF,
-    Qt,
-    QThread,
-    Property,
-    Signal,
-)
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
-    QCheckBox,
+    QComboBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -64,6 +55,7 @@ from ..models import (
     ScriptMode,
     SubtitleSegment,
 )
+from ..ocr_engine import diagnose_enhance_decoding
 from ..pipeline import VideoInfo, extract_subtitles, inspect_video, read_frame_at
 from .roi_canvas import ROICanvas
 
@@ -76,63 +68,73 @@ def _scaled_size(base_size: int) -> int:
 
 
 _THEMES = {
-    # Apple Human Interface Guidelines semantic palette (dark & light)
-    # with accessible >= 4.5:1 text/button contrast per apple-design-skill tokens.md
     "dark": {
-        "bg": "#0b0b0d",
-        "surface": "#1c1c1e",
-        "alt": "#242426",
-        "alt2": "#1c1c1e",
-        "border": "#38383a",
-        "text": "#f5f5f7",
-        "muted": "#aeaeb2",
-        "accent": "#30d158",
-        "accent_hover": "#28b84c",
-        "accent_text": "#04210b",
-        "btn_bg": "#2c2c2e",
-        "btn_hover": "#3a3a3c",
-        "btn_disabled_bg": "#1c1c1e",
-        "btn_disabled_fg": "#636366",
-        "seg_track": "#2c2c2e",
-        "seg_sel": "#48484a",
+        "bg": "#0e0e0e",
+        "header": "#111111",
+        "card": "#141414",
+        "inner": "#101010",
+        "elev": "#1e1e1e",
+        "elev_hover": "#282828",
+        "seg_track": "#161616",
+        "seg_sel": "#252525",
+        "border": "#272727",
+        "border_soft": "#202020",
+        "text": "#f4f4f5",
+        "text_2": "#a1a1aa",
+        "muted": "#8e8e93",
+        "primary_bg": "#f4f4f5",
+        "primary_hover": "#ffffff",
+        "primary_fg": "#0f0f0f",
+        "disabled_bg": "#1f1f1f",
+        "disabled_fg": "#6b6b70",
+        "badge_bg": "#232323",
+        "badge_fg": "#a1a1aa",
+        "badge_active_bg": "#3a3a3a",
+        "badge_active_fg": "#f4f4f5",
+        "amber_bg": "#2b2109",
+        "amber_fg": "#fcd34d",
+        "green_fg": "#4ade80",
         "red_fill": "#d83b31",
         "red_hover": "#e14a40",
-        "thumb_bg": "#000000",
-        "sel_bg": "#1e3a28",
+        "sel_bg": "#262626",
         "sel_fg": "#ffffff",
-        "amber_bg": "#2d220a",
-        "amber_fg": "#ffd60a",
-        "amber_border": "#8f6b00",
-        "green_bg": "#1c1c1e",
-        "green_fg": "#4ad968",
+        "slider_track": "#2c2c2c",
+        "slider_fill": "#e4e4e7",
+        "thumb_bg": "#ffffff",
     },
     "light": {
-        "bg": "#f2f2f7",
-        "surface": "#ffffff",
-        "alt": "#ffffff",
-        "alt2": "#f8f8fb",
-        "border": "#d1d1d6",
-        "text": "#1d1d1f",
-        "muted": "#515158",
-        "accent": "#187a35",
-        "accent_hover": "#12632a",
-        "accent_text": "#ffffff",
-        "btn_bg": "#e5e5ea",
-        "btn_hover": "#d7d7dd",
-        "btn_disabled_bg": "#f2f2f7",
-        "btn_disabled_fg": "#8e8e93",
-        "seg_track": "#e5e5ea",
+        "bg": "#f4f4f5",
+        "header": "#ffffff",
+        "card": "#ffffff",
+        "inner": "#fafafa",
+        "elev": "#f4f4f5",
+        "elev_hover": "#e4e4e7",
+        "seg_track": "#f0f0f2",
         "seg_sel": "#ffffff",
+        "border": "#e4e4e7",
+        "border_soft": "#ececef",
+        "text": "#09090b",
+        "text_2": "#52525b",
+        "muted": "#62626b",
+        "primary_bg": "#18181b",
+        "primary_hover": "#27272a",
+        "primary_fg": "#ffffff",
+        "disabled_bg": "#f0f0f2",
+        "disabled_fg": "#9ca3af",
+        "badge_bg": "#e4e4e7",
+        "badge_fg": "#52525b",
+        "badge_active_bg": "#18181b",
+        "badge_active_fg": "#ffffff",
+        "amber_bg": "#fef3c7",
+        "amber_fg": "#92400e",
+        "green_fg": "#15803d",
         "red_fill": "#de332a",
         "red_hover": "#c72a22",
-        "thumb_bg": "#e5e5ea",
-        "sel_bg": "#d6f5de",
-        "sel_fg": "#0b3d18",
-        "amber_bg": "#fff4d6",
-        "amber_fg": "#7a4f00",
-        "amber_border": "#d49400",
-        "green_bg": "#ffffff",
-        "green_fg": "#157a34",
+        "sel_bg": "#e4e4e7",
+        "sel_fg": "#09090b",
+        "slider_track": "#d4d4d8",
+        "slider_fill": "#18181b",
+        "thumb_bg": "#18181b",
     },
 }
 
@@ -147,19 +149,49 @@ QWidget {{
     font-size: {_scaled_size(12)}px;
     font-weight: bold;
 }}
-QFrame#TopBar, QFrame#Card {{
-    background-color: {p['surface']};
+QFrame#HeaderBar {{
+    background-color: {p['header']};
+    border: none;
+    border-bottom: 1px solid {p['border']};
+}}
+QFrame#FooterBar {{
+    background-color: {p['header']};
+    border: none;
+    border-top: 1px solid {p['border']};
+}}
+QFrame#Card {{
+    background-color: {p['card']};
+    border: 1px solid {p['border']};
+    border-radius: 12px;
+}}
+QFrame#CardHeaderDivider {{
+    background-color: {p['border_soft']};
+    border: none;
+}}
+QFrame#PreviewStage {{
+    background-color: {p['inner']};
+    border: 1px solid {p['border_soft']};
+    border-radius: 8px;
+}}
+QFrame#SegTrack {{
+    background-color: {p['seg_track']};
+    border: 1px solid {p['border']};
+    border-radius: 9px;
+}}
+QFrame#IconBadge {{
+    background-color: {p['elev']};
     border: 1px solid {p['border']};
     border-radius: 10px;
 }}
-QFrame#InfoBox {{
-    background-color: {p['alt']};
+QFrame#ValueBox {{
+    background-color: {p['inner']};
     border: 1px solid {p['border']};
-    border-radius: 8px;
+    border-radius: 6px;
 }}
-QFrame#Divider {{
-    background-color: {p['border']};
-    border: none;
+QFrame#PopoverCard {{
+    background-color: {p['card']};
+    border: 1px solid {p['border']};
+    border-radius: 12px;
 }}
 QLabel {{
     background: transparent;
@@ -168,181 +200,263 @@ QLabel {{
 QLabel#Brand {{
     color: {p['text']};
     font-size: {_scaled_size(14)}px;
-    letter-spacing: 0.4px;
+}}
+QLabel#PageTitle {{
+    color: {p['text']};
+    font-size: {_scaled_size(24)}px;
+}}
+QLabel#PageSubtitle {{
+    color: {p['text_2']};
+    font-size: {_scaled_size(12)}px;
+    font-weight: normal;
+}}
+QLabel#CardTitle {{
+    color: {p['text']};
+    font-size: {_scaled_size(13)}px;
 }}
 QLabel#Muted {{
     color: {p['muted']};
     font-size: {_scaled_size(11)}px;
+    font-weight: normal;
 }}
-QLabel#SectionTitle {{
-    color: {p['muted']};
-    font-size: {_scaled_size(11)}px;
-    letter-spacing: 0.8px;
+QLabel#MutedBold {{
+    color: {p['text_2']};
+    font-size: {_scaled_size(12)}px;
 }}
-QLabel#ValueAccent {{
-    color: {p['accent']};
-    font-size: {_scaled_size(13)}px;
+QLabel#EmptyTitle {{
+    color: {p['text']};
+    font-size: {_scaled_size(14)}px;
+}}
+QLabel#StepBadge {{
+    background-color: {p['badge_bg']};
+    color: {p['badge_fg']};
+    border-radius: 10px;
+    font-size: {_scaled_size(10)}px;
 }}
 QLabel#ThumbBox {{
-    background-color: {p['thumb_bg']};
+    background-color: {p['inner']};
     border: 1px solid {p['border']};
     border-radius: 8px;
     color: {p['muted']};
 }}
+QLabel#DotIndicator {{
+    color: {p['muted']};
+    font-size: {_scaled_size(11)}px;
+    font-weight: normal;
+}}
 QPushButton, QToolButton {{
-    background-color: {p['btn_bg']};
+    background-color: {p['elev']};
+    color: {p['text']};
+    border: 1px solid {p['border']};
+    border-radius: 7px;
+    padding: 5px 12px;
+    min-height: 18px;
+    font-size: {_scaled_size(12)}px;
+}}
+QPushButton:hover, QToolButton:hover {{
+    background-color: {p['elev_hover']};
+}}
+QPushButton:disabled, QToolButton:disabled {{
+    background-color: {p['disabled_bg']};
+    color: {p['disabled_fg']};
+    border-color: {p['border_soft']};
+}}
+QPushButton#Primary {{
+    background-color: {p['primary_bg']};
+    color: {p['primary_fg']};
+    border: none;
+    border-radius: 7px;
+    padding: 6px 14px;
+}}
+QPushButton#Primary:hover {{
+    background-color: {p['primary_hover']};
+}}
+QPushButton#Primary:disabled {{
+    background-color: {p['disabled_bg']};
+    color: {p['disabled_fg']};
+    border: none;
+}}
+QPushButton#OpenVideoBtn {{
+    background-color: #3f3f46;
+    color: #ffffff;
+    border: none;
+    border-radius: 7px;
+    padding: 7px 16px;
+}}
+QPushButton#OpenVideoBtn:hover {{
+    background-color: #52525b;
+}}
+QPushButton#ApproveBtn {{
+    background-color: #16a34a;
+    color: #ffffff;
+    border: none;
+    border-radius: 7px;
+    padding: 6px 14px;
+}}
+QPushButton#ApproveBtn:hover {{
+    background-color: #15803d;
+}}
+QPushButton#ApproveBtn:disabled {{
+    background-color: {p['disabled_bg']};
+    color: {p['disabled_fg']};
+    border: none;
+}}
+QPushButton#Danger {{
+    background-color: {p['red_fill']};
+    color: #ffffff;
+    border: none;
+    border-radius: 7px;
+    padding: 6px 14px;
+}}
+QPushButton#Danger:hover {{
+    background-color: {p['red_hover']};
+}}
+QPushButton#SegBtn {{
+    background-color: transparent;
+    color: {p['text_2']};
+    border: none;
+    border-radius: 6px;
+    padding: 5px 14px;
+}}
+QPushButton#SegBtn:hover {{
+    color: {p['text']};
+    background-color: {p['elev']};
+}}
+QPushButton#SegBtnActive {{
+    background-color: {p['seg_sel']};
     color: {p['text']};
     border: 1px solid {p['border']};
     border-radius: 6px;
-    padding: 6px 12px;
-    min-height: 18px;
-    font-size: {_scaled_size(12)}px;
-    font-weight: bold;
+    padding: 5px 14px;
 }}
-QPushButton:hover, QToolButton:hover {{
-    background-color: {p['btn_hover']};
+QPushButton#GhostBtn {{
+    background-color: transparent;
+    color: {p['text_2']};
+    border: 1px solid {p['border']};
+    border-radius: 6px;
+    padding: 4px 10px;
+}}
+QPushButton#GhostBtn:hover {{
+    color: {p['text']};
+    background-color: {p['elev']};
 }}
 QToolButton::menu-indicator {{
     image: none;
     width: 0px;
 }}
 QMenu {{
-    background-color: {p['surface']};
+    background-color: {p['card']};
     color: {p['text']};
     border: 1px solid {p['border']};
     border-radius: 10px;
     padding: 6px;
 }}
 QMenu::item {{
-    padding: 7px 24px 7px 12px;
+    padding: 7px 20px 7px 12px;
     border-radius: 6px;
 }}
 QMenu::item:selected {{
-    background-color: {p['sel_bg']};
-    color: {p['sel_fg']};
+    background-color: {p['elev_hover']};
+    color: {p['text']};
 }}
 QMenu::separator {{
     height: 1px;
     background: {p['border']};
-    margin: 5px 8px;
+    margin: 5px 6px;
 }}
-QPushButton:disabled {{
-    background-color: {p['btn_disabled_bg']};
-    color: {p['btn_disabled_fg']};
-    border-color: {p['border']};
-}}
-QPushButton#Primary {{
-    background-color: {p['accent']};
-    color: {p['accent_text']};
-    border: 1px solid {p['accent']};
-}}
-QPushButton#Primary:hover {{
-    background-color: {p['accent_hover']};
-    border-color: {p['accent_hover']};
-}}
-QPushButton#Primary:disabled {{
-    background-color: {p['btn_disabled_bg']};
-    color: {p['btn_disabled_fg']};
-    border-color: {p['border']};
-}}
-QPushButton#Danger {{
-    background-color: {p['red_fill']};
-    color: #ffffff;
-    border: 1px solid {p['red_fill']};
-}}
-QPushButton#Danger:hover {{
-    background-color: {p['red_hover']};
-    border-color: {p['red_hover']};
-}}
-QPushButton#TabActive {{
-    background-color: {p['seg_sel']};
+QComboBox {{
+    background-color: {p['inner']};
     color: {p['text']};
     border: 1px solid {p['border']};
+    border-radius: 7px;
+    padding: 6px 10px;
+    min-height: 18px;
 }}
-QPushButton#FilterAmber {{
-    background-color: {p['amber_bg']};
-    color: {p['amber_fg']};
-    border: 1px solid {p['amber_border']};
+QComboBox::drop-down {{
+    border: none;
+    width: 22px;
+}}
+QComboBox QAbstractItemView {{
+    background-color: {p['card']};
+    color: {p['text']};
+    border: 1px solid {p['border']};
+    selection-background-color: {p['elev_hover']};
+    selection-color: {p['text']};
+    outline: none;
+    padding: 4px;
+}}
+QComboBox QAbstractItemView::item {{
+    background-color: {p['card']};
+    color: {p['text']};
+    padding: 6px 10px;
+    min-height: 22px;
+}}
+QComboBox QAbstractItemView::item:selected,
+QComboBox QAbstractItemView::item:hover {{
+    background-color: {p['elev_hover']};
+    color: {p['text']};
 }}
 QLineEdit, QTextEdit {{
-    background-color: {p['alt']};
+    background-color: {p['inner']};
     color: {p['text']};
     border: 1px solid {p['border']};
-    border-radius: 6px;
+    border-radius: 7px;
     padding: 5px 8px;
     selection-background-color: {p['sel_bg']};
     selection-color: {p['sel_fg']};
 }}
 QTextEdit {{
     font-family: "Noto Sans CJK SC", "Noto Sans CJK TC", "Arial", sans-serif;
-    font-size: {_scaled_size(15)}px;
-    font-weight: bold;
-    border-radius: 8px;
+    font-size: {_scaled_size(14)}px;
 }}
 QTableWidget {{
-    background-color: {p['surface']};
-    alternate-background-color: {p['alt2']};
-    gridline-color: {p['border']};
-    border: 1px solid {p['border']};
-    border-radius: 10px;
+    background-color: {p['card']};
+    alternate-background-color: {p['inner']};
+    gridline-color: {p['border_soft']};
+    border: none;
     font-family: "Noto Sans CJK SC", "Noto Sans CJK TC", "Arial", sans-serif;
     font-size: {_scaled_size(12)}px;
-    font-weight: bold;
     selection-background-color: {p['sel_bg']};
     selection-color: {p['sel_fg']};
 }}
 QHeaderView::section {{
-    background-color: {p['surface']};
+    background-color: {p['card']};
     color: {p['muted']};
     border: none;
     border-bottom: 1px solid {p['border']};
-    border-right: 1px solid {p['border']};
-    padding: 7px 6px;
+    padding: 8px 6px;
     font-size: {_scaled_size(11)}px;
-    font-weight: bold;
 }}
-QProgressBar {{
-    background-color: {p['seg_track']};
+QSlider {{
+    background: transparent;
     border: none;
-    border-radius: 4px;
-    height: 8px;
-    text-align: center;
-}}
-QProgressBar::chunk {{
-    background-color: {p['accent']};
-    border-radius: 4px;
 }}
 QSlider::groove:horizontal {{
     height: 4px;
-    background: {p['seg_track']};
+    background: {p['slider_track']};
     border-radius: 2px;
 }}
 QSlider::sub-page:horizontal {{
-    background: {p['accent']};
+    background: {p['slider_fill']};
     border-radius: 2px;
 }}
 QSlider::handle:horizontal {{
-    background: #ffffff;
+    background: {p['thumb_bg']};
     border: 1px solid {p['border']};
-    width: 16px;
-    height: 16px;
-    margin: -6px 0;
-    border-radius: 8px;
+    width: 12px;
+    height: 12px;
+    margin: -4px 0;
+    border-radius: 6px;
 }}
-QCheckBox {{
-    spacing: 7px;
-    background: transparent;
+QProgressBar {{
+    background-color: {p['slider_track']};
+    border: none;
+    border-radius: 3px;
+    height: 6px;
 }}
-QCheckBox::indicator {{
-    width: 17px;
-    height: 17px;
-    border: 1px solid {p['muted']};
-    border-radius: 4px;
-    background: {p['alt']};
-}}
-QCheckBox::indicator:checked {{
-    background: {p['accent']};
-    border-color: {p['accent']};
+QProgressBar::chunk {{
+    background-color: {p['primary_bg']};
+    border-radius: 3px;
 }}
 """
 
@@ -351,12 +465,6 @@ _SRT_TIME_RE = re.compile(r"^(\d+):(\d{2}):(\d{2})[,.](\d{1,3})$")
 
 
 def _sensitivity_to_threshold(sensitivity: int) -> float:
-    """Map user Sensitivity (1..20, capped at 20) to grayscale diff threshold.
-
-    1  -> 10.0 (skips most frames, fastest on weak CPUs)
-    15 -> 3.0  (balanced default for hardcoded Chinese subtitles)
-    20 -> 0.5  (most sensitive, catches tiny 1-char/faint changes)
-    """
     clamped = max(1, min(20, int(round(sensitivity))))
     return round(10.5 - (clamped * 0.5), 2)
 
@@ -378,160 +486,146 @@ def _format_duration_short(ms: int) -> str:
 
 
 def _normalize_status(status: ReviewStatus) -> ReviewStatus:
-    """Collapse legacy VERIFIED status to APPROVED (only Approved / To check remain)."""
-    if status == ReviewStatus.VERIFIED:
-        return ReviewStatus.APPROVED
-    return status
+    return ReviewStatus.APPROVED if status == ReviewStatus.VERIFIED else status
 
 
-def _make_gear_icon(color_hex: str, size: int = 20) -> QIcon:
-    """Draw a crisp vector-style gear icon with no external assets."""
+def _make_vector_icon(kind: str, color_hex: str, size: int = 18) -> QIcon:
+    """Draw minimal crisp monochrome icons matching the mockup."""
     pix = QPixmap(size, size)
     pix.fill(Qt.GlobalColor.transparent)
     p = QPainter(pix)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     c = QColor(color_hex)
-    cx = cy = size / 2.0
+    pen = QPen(c, 1.5)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
 
-    # Teeth
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(c)
-    for i in range(8):
-        angle = i * 45.0
-        p.save()
-        p.translate(cx, cy)
-        p.rotate(angle)
-        p.drawRect(QRectF(-1.7, -(size * 0.44), 3.4, size * 0.22))
-        p.restore()
-
-    # Outer ring
-    p.drawEllipse(QPointF(cx, cy), size * 0.30, size * 0.30)
-    # Inner hole
-    p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
-    p.drawEllipse(QPointF(cx, cy), size * 0.14, size * 0.14)
+    if kind == "video":
+        p.drawRoundedRect(QRectF(2.5, 4.0, size - 5.0, size - 8.0), 2.5, 2.5)
+        cx, cy = size / 2.0, size / 2.0
+        p.drawPolygon([QPointF(cx - 2.0, cy - 2.8), QPointF(cx + 3.0, cy), QPointF(cx - 2.0, cy + 2.8)])
+    elif kind == "subtitles":
+        p.drawRoundedRect(QRectF(2.5, 4.0, size - 5.0, size - 8.0), 2.5, 2.5)
+        p.drawLine(QPointF(5.5, size * 0.56), QPointF(size - 5.5, size * 0.56))
+        p.drawLine(QPointF(5.5, size * 0.72), QPointF(size - 8.0, size * 0.72))
+    elif kind == "search":
+        p.drawEllipse(QPointF(size * 0.44, size * 0.44), size * 0.25, size * 0.25)
+        p.drawLine(QPointF(size * 0.62, size * 0.62), QPointF(size - 3.0, size - 3.0))
+    elif kind == "play":
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPolygon([QPointF(5.0, 3.5), QPointF(size - 4.0, size / 2.0), QPointF(5.0, size - 3.5)])
+    elif kind == "export":
+        mid = size / 2.0
+        p.drawLine(QPointF(mid, 3.0), QPointF(mid, size - 6.5))
+        p.drawLine(QPointF(mid - 3.5, size - 9.5), QPointF(mid, size - 6.0))
+        p.drawLine(QPointF(mid + 3.5, size - 9.5), QPointF(mid, size - 6.0))
+        p.drawLine(QPointF(3.5, size - 3.5), QPointF(size - 3.5, size - 3.5))
+    elif kind == "reset":
+        p.drawLine(QPointF(3.0, 6.0), QPointF(3.0, 3.0))
+        p.drawLine(QPointF(3.0, 3.0), QPointF(6.0, 3.0))
+        p.drawLine(QPointF(size - 6.0, 3.0), QPointF(size - 3.0, 3.0))
+        p.drawLine(QPointF(size - 3.0, 3.0), QPointF(size - 3.0, 6.0))
+        p.drawLine(QPointF(3.0, size - 6.0), QPointF(3.0, size - 3.0))
+        p.drawLine(QPointF(3.0, size - 3.0), QPointF(6.0, size - 3.0))
+        p.drawLine(QPointF(size - 6.0, size - 3.0), QPointF(size - 3.0, size - 3.0))
+        p.drawLine(QPointF(size - 3.0, size - 3.0), QPointF(size - 3.0, size - 6.0))
     p.end()
     return QIcon(pix)
 
 
-def _make_bulb_icon(*, lit: bool, color_hex: str, size: int = 20) -> QIcon:
-    """Draw a crisp lightbulb icon (filled amber when light mode is active)."""
-    pix = QPixmap(size, size)
-    pix.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pix)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    cx = size / 2.0
-
-    stroke = QColor("#d97706") if lit else QColor(color_hex)
-    fill = QColor("#fbbf24") if lit else Qt.BrushStyle.NoBrush
-    p.setPen(QPen(stroke, 1.6))
-    p.setBrush(fill)
-
-    # Glass bulb
-    p.drawEllipse(QPointF(cx, size * 0.36), size * 0.24, size * 0.24)
-    # Base screw lines
-    p.setPen(QPen(QColor(color_hex), 1.6))
-    p.drawLine(QPointF(cx - 3.2, size * 0.68), QPointF(cx + 3.2, size * 0.68))
-    p.drawLine(QPointF(cx - 2.6, size * 0.80), QPointF(cx + 2.6, size * 0.80))
-
-    # Subtle rays when lit
-    if lit:
-        p.setPen(QPen(QColor("#f59e0b"), 1.3))
-        p.drawLine(QPointF(cx, 1.0), QPointF(cx, 2.8))
-        p.drawLine(QPointF(2.0, size * 0.36), QPointF(3.8, size * 0.36))
-        p.drawLine(QPointF(size - 3.8, size * 0.36), QPointF(size - 2.0, size * 0.36))
-    p.end()
-    return QIcon(pix)
+def _divider() -> QFrame:
+    d = QFrame()
+    d.setObjectName("CardHeaderDivider")
+    d.setFixedHeight(1)
+    return d
 
 
-class _SlideToggleSwitch(QWidget):
-    """Animated pill toggle switch matching the reference image (check / cross)."""
+class _SpinnerWidget(QWidget):
+    """Compact rotating ring spinner shown while checking Enhance Decoding."""
 
-    toggled = Signal(bool)
-
-    def __init__(self, checked: bool = False, parent: QWidget | None = None) -> None:
+    def __init__(self, size: int = 16, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setFixedSize(50, 26)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._checked = checked
-        self._offset = 1.0 if checked else 0.0
-        self._anim = QPropertyAnimation(self, b"thumb_offset", self)
-        self._anim.setDuration(150)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.setFixedSize(size, size)
+        self._angle = 0
+        self._timer = QTimer(self)
+        self._timer.setInterval(30)
+        self._timer.timeout.connect(self._tick)
 
-    def isChecked(self) -> bool:
-        return self._checked
+    def start(self) -> None:
+        self.setVisible(True)
+        self._timer.start()
 
-    def setChecked(self, state: bool, *, animate: bool = True) -> None:
-        if self._checked == state:
-            return
-        self._checked = state
-        target = 1.0 if state else 0.0
-        if animate:
-            self._anim.stop()
-            self._anim.setStartValue(self._offset)
-            self._anim.setEndValue(target)
-            self._anim.start()
-        else:
-            self._offset = target
-            self.update()
+    def stop(self) -> None:
+        self._timer.stop()
+        self.setVisible(False)
 
-    def _get_offset(self) -> float:
-        return self._offset
-
-    def _set_offset(self, val: float) -> None:
-        self._offset = val
+    def _tick(self) -> None:
+        self._angle = (self._angle + 24) % 360
         self.update()
-
-    thumb_offset = Property(float, _get_offset, _set_offset)
-
-    def mouseReleaseEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.setChecked(not self._checked, animate=True)
-            self.toggled.emit(self._checked)
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        w, h = float(self.width()), float(self.height())
-        radius = h / 2.0
-
-        # Track color interpolates smoothly between dark slate and emerald green
-        off_c = QColor("#3f4451")
-        on_c = QColor("#00c885")
-        t = max(0.0, min(1.0, self._offset))
-        track = QColor(
-            int(off_c.red() + (on_c.red() - off_c.red()) * t),
-            int(off_c.green() + (on_c.green() - off_c.green()) * t),
-            int(off_c.blue() + (on_c.blue() - off_c.blue()) * t),
-        )
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(track)
-        p.drawRoundedRect(QRectF(0, 0, w, h), radius, radius)
-
-        # Draw subtle check mark (left) when ON, or cross (right) when OFF
-        if t > 0.5:
-            pen = QPen(QColor(255, 255, 255, int(255 * min(1.0, (t - 0.5) * 2.0))), 2.4)
-            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            p.setPen(pen)
-            p.drawLine(QPointF(10.0, h * 0.52), QPointF(13.5, h * 0.66))
-            p.drawLine(QPointF(13.5, h * 0.66), QPointF(20.0, h * 0.34))
-        else:
-            alpha = int(210 * min(1.0, (0.5 - t) * 2.0))
-            pen = QPen(QColor(30, 33, 40, alpha), 2.4)
-            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            p.setPen(pen)
-            p.drawLine(QPointF(w - 19.0, h * 0.34), QPointF(w - 10.5, h * 0.66))
-            p.drawLine(QPointF(w - 10.5, h * 0.34), QPointF(w - 19.0, h * 0.66))
-
-        # Circular sliding thumb
-        margin = 3.0
-        thumb_d = h - margin * 2.0
-        thumb_x = margin + (w - thumb_d - margin * 2.0) * t
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#f1f5f9"))
-        p.drawEllipse(QRectF(thumb_x, margin, thumb_d, thumb_d))
+        pen = QPen(QColor("#e4e4e7"), 2.2)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        rect = QRectF(2.5, 2.5, self.width() - 5.0, self.height() - 5.0)
+        p.drawArc(rect, -self._angle * 16, 250 * 16)
         p.end()
+
+
+class _EnhanceCheckWorker(QThread):
+    result = Signal(bool, str)
+
+    def run(self) -> None:
+        ok, msg = diagnose_enhance_decoding()
+        self.result.emit(ok, msg)
+
+
+class _CornerToast(QFrame):
+    """Dismissible error notification box anchored to the bottom-left corner."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setStyleSheet(
+            "QFrame { background-color: #2c1414; border: 1px solid #dc2626; "
+            "border-radius: 8px; }"
+            "QLabel { color: #fecaca; background: transparent; border: none; font-weight: bold; }"
+            "QPushButton { background: transparent; color: #fca5a5; border: none; "
+            "padding: 2px 6px; font-weight: bold; }"
+            "QPushButton:hover { color: #ffffff; }"
+        )
+        hl = QHBoxLayout(self)
+        hl.setContentsMargins(12, 9, 8, 9)
+        hl.setSpacing(8)
+        self._lbl = QLabel()
+        self._lbl.setWordWrap(True)
+        self._lbl.setMaximumWidth(360)
+        hl.addWidget(self._lbl, 1)
+        close_btn = QPushButton("×")
+        close_btn.clicked.connect(self.hide)
+        hl.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignTop)
+
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self.hide)
+        self.hide()
+
+    def show_error(self, message: str, duration_ms: int = 7000) -> None:
+        self._lbl.setText(f"✖️  {message}")
+        self.adjustSize()
+        self.reposition()
+        self.show()
+        self.raise_()
+        self._hide_timer.start(duration_ms)
+
+    def reposition(self) -> None:
+        p = self.parentWidget()
+        if p is None:
+            return
+        self.move(18, max(18, p.height() - self.height() - 48))
 
 
 class _ExtractWorker(QThread):
@@ -569,237 +663,962 @@ class _ExtractWorker(QThread):
 
 
 class HardSubApp(QMainWindow):
-    """Minimal SubtitleKit-style GUI with EN/VI JSON i18n and Dark/Light mode."""
+    """Exact 3-screen Hardsub Extractor UI (Extract, Review, Settings popover)."""
 
     def __init__(self) -> None:
         super().__init__()
         self._i18n = Translator("en")
         self._theme = "dark"
+        self._active_tab = "extract"
+        self._filter_mode = "all"
+        self._txt_include_ts = False
+        self._enhance_decoding = False
+        self._is_paused = False
+        self._last_done_stats: ExtractionStats | None = None
 
-        self.resize(1240, 780)
-        self.setMinimumSize(980, 640)
-
-        self._video_path: str = ""
+        self._video_path = ""
         self._video_info: VideoInfo | None = None
         self._segments: list[SubtitleSegment] = []
         self._row_to_seg_idx: list[int] = []
         self._selected_seg_idx: int | None = None
-        self._filter_mode = "all"
-        self._is_paused = False
-        self._last_done_stats: ExtractionStats | None = None
 
         self._worker: _ExtractWorker | None = None
+        self._enhance_worker: _EnhanceCheckWorker | None = None
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
 
+        self.resize(1280, 780)
+        self.setMinimumSize(1020, 660)
+
         self._build_ui()
+        self._toast = _CornerToast(self)
         self._apply_theme()
         self._apply_translations()
         self._switch_tab("extract")
         self._update_approve_buttons()
 
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "_toast") and self._toast.isVisible():
+            self._toast.reposition()
+
     def _t(self, key: str, **kwargs) -> str:
         return self._i18n.t(key, **kwargs)
 
-    # ------------------------------------------------------------------ UI Build
+    # ------------------------------------------------------------------ Shell
     def _build_ui(self) -> None:
         root = QWidget()
         self.setCentralWidget(root)
         outer = QVBoxLayout(root)
-        outer.setContentsMargins(16, 16, 16, 16)
-        outer.setSpacing(12)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        # Top toolbar
-        top = QFrame()
-        top.setObjectName("TopBar")
-        top_layout = QHBoxLayout(top)
-        top_layout.setContentsMargins(16, 10, 14, 10)
-        top_layout.setSpacing(8)
-
-        self._brand_lbl = QLabel()
-        self._brand_lbl.setObjectName("Brand")
-        top_layout.addWidget(self._brand_lbl)
-        top_layout.addSpacing(10)
-
-        self._btn_open = QPushButton()
-        self._btn_open.setObjectName("Primary")
-        self._btn_open.clicked.connect(self._open_video)
-        top_layout.addWidget(self._btn_open)
-
-        self._btn_load = QPushButton()
-        self._btn_load.clicked.connect(self._load_session)
-        top_layout.addWidget(self._btn_load)
-
-        self._btn_save = QPushButton()
-        self._btn_save.clicked.connect(self._save_session)
-        top_layout.addWidget(self._btn_save)
-
-        self._video_label = QLabel()
-        self._video_label.setObjectName("Muted")
-        top_layout.addSpacing(10)
-        top_layout.addWidget(self._video_label, 1)
-
-        # Single gear options dropdown (Theme lightbulb + Language switcher)
-        self._btn_options = QToolButton()
-        self._btn_options.setFixedSize(36, 32)
-        self._btn_options.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self._options_menu = QMenu(self)
-        self._btn_options.setMenu(self._options_menu)
-        self._rebuild_options_menu()
-        top_layout.addWidget(self._btn_options)
-
-        self._tab_btn_extract = QPushButton()
-        self._tab_btn_extract.clicked.connect(lambda: self._switch_tab("extract"))
-        top_layout.addWidget(self._tab_btn_extract)
-
-        self._tab_btn_review = QPushButton()
-        self._tab_btn_review.clicked.connect(lambda: self._switch_tab("review"))
-        top_layout.addWidget(self._tab_btn_review)
-
-        outer.addWidget(top)
+        outer.addWidget(self._build_header())
 
         self._stack = QStackedWidget()
         self._stack.addWidget(self._build_extract_view())
         self._stack.addWidget(self._build_review_view())
         outer.addWidget(self._stack, 1)
 
-    def _switch_tab(self, name: str) -> None:
-        if name == "extract":
-            self._stack.setCurrentIndex(0)
-            self._tab_btn_extract.setObjectName("TabActive")
-            self._tab_btn_review.setObjectName("")
-        else:
-            self._stack.setCurrentIndex(1)
-            self._tab_btn_review.setObjectName("TabActive")
-            self._tab_btn_extract.setObjectName("")
-        for b in (self._tab_btn_extract, self._tab_btn_review):
-            b.style().unpolish(b)
-            b.style().polish(b)
+        outer.addWidget(self._build_footer())
 
-    def _rebuild_options_menu(self) -> None:
-        self._options_menu.clear()
-        fg = _THEMES[self._theme]["text"]
-        self._btn_options.setIcon(_make_gear_icon(fg, size=20))
+    def _build_header(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("HeaderBar")
+        bar.setFixedHeight(58)
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(20, 8, 20, 8)
+        layout.setSpacing(8)
 
-        # Theme row: lightbulb icon + animated pill slide toggle (checked = Light mode)
-        theme_row = QWidget()
-        theme_row.setStyleSheet("background: transparent;")
-        tr_layout = QHBoxLayout(theme_row)
-        tr_layout.setContentsMargins(10, 6, 10, 6)
-        tr_layout.setSpacing(10)
+        # Left wordmark
+        self._brand_lbl = QLabel()
+        self._brand_lbl.setObjectName("Brand")
+        layout.addWidget(self._brand_lbl)
+        layout.addStretch(1)
 
-        self._theme_bulb_lbl = QLabel()
-        self._theme_bulb_lbl.setPixmap(
-            _make_bulb_icon(lit=(self._theme == "light"), color_hex=fg, size=20).pixmap(20, 20)
-        )
-        tr_layout.addWidget(self._theme_bulb_lbl)
-        tr_layout.addStretch()
+        # Centered segmented pill: (1) Extract | (2) Review
+        seg_track = QFrame()
+        seg_track.setObjectName("SegTrack")
+        st_l = QHBoxLayout(seg_track)
+        st_l.setContentsMargins(4, 3, 4, 3)
+        st_l.setSpacing(4)
 
-        self._theme_toggle = _SlideToggleSwitch(checked=(self._theme == "light"), parent=theme_row)
-        self._theme_toggle.toggled.connect(
-            lambda is_light: self._set_theme("light" if is_light else "dark", rebuild_menu=False)
-        )
-        tr_layout.addWidget(self._theme_toggle)
+        self._nav_extract_btn = QPushButton()
+        self._nav_extract_btn.setObjectName("SegBtnActive")
+        self._nav_extract_btn.clicked.connect(lambda: self._switch_tab("extract"))
+        st_l.addWidget(self._nav_extract_btn)
 
-        theme_action = QWidgetAction(self._options_menu)
-        theme_action.setDefaultWidget(theme_row)
-        self._options_menu.addAction(theme_action)
+        self._nav_review_btn = QPushButton()
+        self._nav_review_btn.setObjectName("SegBtn")
+        self._nav_review_btn.clicked.connect(lambda: self._switch_tab("review"))
+        st_l.addWidget(self._nav_review_btn)
 
-        self._options_menu.addSeparator()
+        layout.addWidget(seg_track)
+        layout.addStretch(1)
 
-        # Language entries loaded dynamically from locales/*.json
-        for lang_code in self._i18n.available_languages():
-            label = lang_code.upper()
-            lang_file = self._i18n.locales_dir / f"{lang_code}.json"
-            if lang_file.exists():
+        # Right: Session ⌄  and  Settings ⌄
+        self._btn_session = QToolButton()
+        self._btn_session.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._session_menu = QMenu(self)
+        self._act_open_session = QAction(self._session_menu)
+        self._act_open_session.triggered.connect(self._load_session)
+        self._act_save_session = QAction(self._session_menu)
+        self._act_save_session.triggered.connect(self._save_session)
+        self._session_menu.addAction(self._act_open_session)
+        self._session_menu.addAction(self._act_save_session)
+        self._btn_session.setMenu(self._session_menu)
+        layout.addWidget(self._btn_session)
+
+        self._btn_settings = QToolButton()
+        self._btn_settings.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._settings_menu = QMenu(self)
+        self._build_settings_popover()
+        self._btn_settings.setMenu(self._settings_menu)
+        layout.addWidget(self._btn_settings)
+
+        return bar
+
+    def _build_settings_popover(self) -> None:
+        """Exact Screen 3 popover: Appearance [Dark Default | Light] + Interface language."""
+        self._settings_menu.clear()
+        card = QWidget()
+        card.setFixedWidth(256)
+        card.setStyleSheet("background: transparent;")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(10, 8, 10, 10)
+        cl.setSpacing(10)
+
+        self._appearance_lbl = QLabel()
+        self._appearance_lbl.setObjectName("MutedBold")
+        cl.addWidget(self._appearance_lbl)
+
+        app_track = QFrame()
+        app_track.setObjectName("SegTrack")
+        al = QHBoxLayout(app_track)
+        al.setContentsMargins(3, 3, 3, 3)
+        al.setSpacing(3)
+
+        self._btn_theme_dark = QPushButton()
+        self._btn_theme_dark.clicked.connect(lambda: self._set_theme("dark"))
+        al.addWidget(self._btn_theme_dark, 1)
+
+        self._btn_theme_light = QPushButton()
+        self._btn_theme_light.clicked.connect(lambda: self._set_theme("light"))
+        al.addWidget(self._btn_theme_light, 1)
+        cl.addWidget(app_track)
+
+        self._lang_title_lbl = QLabel()
+        self._lang_title_lbl.setObjectName("MutedBold")
+        cl.addWidget(self._lang_title_lbl)
+
+        self._lang_combo = QComboBox()
+        self._populate_lang_combo()
+        self._lang_combo.currentIndexChanged.connect(self._on_lang_combo_changed)
+        cl.addWidget(self._lang_combo)
+        self._style_lang_popup()
+
+        cl.addWidget(_divider())
+
+        # Option C: Enhance Decoding (GPU hwaccel decode + GPU OCR provider with live check)
+        enh_hdr = QHBoxLayout()
+        enh_hdr.setSpacing(6)
+        self._enhance_lbl = QLabel()
+        self._enhance_lbl.setObjectName("MutedBold")
+        enh_hdr.addWidget(self._enhance_lbl)
+        enh_hdr.addStretch(1)
+        self._enhance_spinner = _SpinnerWidget(16)
+        self._enhance_spinner.setVisible(False)
+        enh_hdr.addWidget(self._enhance_spinner)
+        self._enhance_status_lbl = QLabel("")
+        self._enhance_status_lbl.setFixedWidth(22)
+        self._enhance_status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        enh_hdr.addWidget(self._enhance_status_lbl)
+        cl.addLayout(enh_hdr)
+
+        enh_track = QFrame()
+        enh_track.setObjectName("SegTrack")
+        el_h = QHBoxLayout(enh_track)
+        el_h.setContentsMargins(3, 3, 3, 3)
+        el_h.setSpacing(3)
+
+        self._btn_enhance_off = QPushButton()
+        self._btn_enhance_off.clicked.connect(lambda: self._set_enhance_decoding(False))
+        el_h.addWidget(self._btn_enhance_off, 1)
+
+        self._btn_enhance_on = QPushButton()
+        self._btn_enhance_on.clicked.connect(lambda: self._set_enhance_decoding(True))
+        el_h.addWidget(self._btn_enhance_on, 1)
+        cl.addWidget(enh_track)
+
+        self._enhance_hint_lbl = QLabel()
+        self._enhance_hint_lbl.setObjectName("Muted")
+        self._enhance_hint_lbl.setWordWrap(True)
+        cl.addWidget(self._enhance_hint_lbl)
+
+        action = QWidgetAction(self._settings_menu)
+        action.setDefaultWidget(card)
+        self._settings_menu.addAction(action)
+
+    def _populate_lang_combo(self) -> None:
+        self._lang_combo.blockSignals(True)
+        self._lang_combo.clear()
+        for code in self._i18n.available_languages():
+            label = code.upper()
+            lf = self._i18n.locales_dir / f"{code}.json"
+            if lf.exists():
                 try:
-                    import json
-
-                    data = json.loads(lang_file.read_text(encoding="utf-8"))
+                    data = json.loads(lf.read_text(encoding="utf-8"))
                     if isinstance(data, dict) and data.get("_language_name"):
                         label = str(data["_language_name"])
                 except Exception:
                     pass
-            act = QAction(label, self._options_menu)
-            act.setCheckable(True)
-            act.setChecked(lang_code == self._i18n.lang)
-            act.triggered.connect(lambda _checked=False, code=lang_code: self._set_language(code))
-            self._options_menu.addAction(act)
+            self._lang_combo.addItem(label, code)
+        idx = self._lang_combo.findData(self._i18n.lang)
+        if idx >= 0:
+            self._lang_combo.setCurrentIndex(idx)
+        self._lang_combo.blockSignals(False)
 
-    def _set_language(self, lang_code: str) -> None:
-        self._i18n.set_language(lang_code)
-        self._apply_translations()
-        self._rebuild_options_menu()
+    def _on_lang_combo_changed(self, index: int) -> None:
+        code = self._lang_combo.itemData(index)
+        if code and code != self._i18n.lang:
+            self._i18n.set_language(str(code))
+            self._apply_translations()
 
-    def _set_theme(self, theme: str, *, rebuild_menu: bool = True) -> None:
+    def _build_footer(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("FooterBar")
+        bar.setFixedHeight(36)
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(20, 0, 20, 0)
+
+        self._footer_left = QLabel()
+        self._footer_left.setObjectName("DotIndicator")
+        layout.addWidget(self._footer_left)
+        layout.addStretch(1)
+
+        self._footer_right = QLabel()
+        self._footer_right.setObjectName("Muted")
+        layout.addWidget(self._footer_right)
+        return bar
+
+    # ------------------------------------------------------------------ Screen 1: Extract
+    def _build_extract_view(self) -> QWidget:
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(22, 18, 22, 18)
+        outer.setSpacing(14)
+
+        # Title area
+        hdr = QVBoxLayout()
+        hdr.setSpacing(3)
+        self._extract_title_lbl = QLabel()
+        self._extract_title_lbl.setObjectName("PageTitle")
+        hdr.addWidget(self._extract_title_lbl)
+        self._extract_sub_lbl = QLabel()
+        self._extract_sub_lbl.setObjectName("PageSubtitle")
+        hdr.addWidget(self._extract_sub_lbl)
+        outer.addLayout(hdr)
+
+        # Two-column content
+        row = QHBoxLayout()
+        row.setSpacing(14)
+
+        # Left card: Video preview
+        left = QFrame()
+        left.setObjectName("Card")
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(0)
+
+        l_top = QHBoxLayout()
+        l_top.setContentsMargins(16, 12, 16, 12)
+        self._preview_title_lbl = QLabel()
+        self._preview_title_lbl.setObjectName("CardTitle")
+        l_top.addWidget(self._preview_title_lbl)
+        l_top.addStretch(1)
+        self._preview_file_lbl = QLabel()
+        self._preview_file_lbl.setObjectName("Muted")
+        l_top.addWidget(self._preview_file_lbl)
+        ll.addLayout(l_top)
+        ll.addWidget(_divider())
+
+        stage_wrap = QWidget()
+        stage_wrap.setStyleSheet("background: transparent;")
+        sw_l = QVBoxLayout(stage_wrap)
+        sw_l.setContentsMargins(12, 12, 12, 10)
+        sw_l.setSpacing(10)
+
+        self._preview_stack = QStackedWidget()
+        # Page 0: Empty state
+        empty = QFrame()
+        empty.setObjectName("PreviewStage")
+        el = QVBoxLayout(empty)
+        el.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        el.setSpacing(10)
+
+        self._video_empty_icon = QFrame()
+        self._video_empty_icon.setObjectName("IconBadge")
+        self._video_empty_icon.setFixedSize(44, 44)
+        vi_l = QVBoxLayout(self._video_empty_icon)
+        vi_l.setContentsMargins(0, 0, 0, 0)
+        vi_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._video_icon_lbl = QLabel()
+        vi_l.addWidget(self._video_icon_lbl)
+        el.addWidget(self._video_empty_icon, 0, Qt.AlignmentFlag.AlignCenter)
+
+        self._empty_video_title = QLabel()
+        self._empty_video_title.setObjectName("EmptyTitle")
+        self._empty_video_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        el.addWidget(self._empty_video_title)
+
+        self._empty_video_hint = QLabel()
+        self._empty_video_hint.setObjectName("Muted")
+        self._empty_video_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        el.addWidget(self._empty_video_hint)
+
+        self._btn_open_video = QPushButton()
+        self._btn_open_video.setObjectName("OpenVideoBtn")
+        self._btn_open_video.setStyleSheet(
+            "QPushButton { background-color: #3f3f46; color: #ffffff; border: none; "
+            "border-radius: 7px; padding: 7px 16px; font-weight: bold; } "
+            "QPushButton:hover { background-color: #52525b; }"
+        )
+        self._btn_open_video.setMinimumHeight(34)
+        self._btn_open_video.clicked.connect(self._open_video)
+        el.addSpacing(4)
+        el.addWidget(self._btn_open_video, 0, Qt.AlignmentFlag.AlignCenter)
+        self._preview_stack.addWidget(empty)
+
+        # Page 1: Interactive ROI canvas
+        self._roi_canvas = ROICanvas()
+        self._preview_stack.addWidget(self._roi_canvas)
+        sw_l.addWidget(self._preview_stack, 1)
+
+        # Bottom scrubber row
+        scrub = QHBoxLayout()
+        scrub.setSpacing(10)
+        self._scrub_play_lbl = QLabel("▷")
+        self._scrub_play_lbl.setObjectName("Muted")
+        scrub.addWidget(self._scrub_play_lbl)
+
+        self._scrub_time_lbl = QLabel("00:00:00")
+        self._scrub_time_lbl.setObjectName("Muted")
+        self._scrub_time_lbl.setMinimumWidth(62)
+        scrub.addWidget(self._scrub_time_lbl)
+
+        self._scrub_slider = QSlider(Qt.Orientation.Horizontal)
+        self._scrub_slider.setRange(0, 100)
+        self._scrub_slider.valueChanged.connect(self._on_scrub_change)
+        scrub.addWidget(self._scrub_slider, 1)
+
+        self._btn_reset = QPushButton()
+        self._btn_reset.setObjectName("GhostBtn")
+        self._btn_reset.clicked.connect(
+            lambda: self._roi_canvas.set_roi(ROIRect(x=0.06, y=0.78, w=0.88, h=0.17))
+        )
+        scrub.addWidget(self._btn_reset)
+        sw_l.addLayout(scrub)
+
+        ll.addWidget(stage_wrap, 1)
+        row.addWidget(left, 1)
+
+        # Right card: Extraction setup
+        right = QFrame()
+        right.setObjectName("Card")
+        right.setFixedWidth(320)
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(0)
+
+        r_hdr = QHBoxLayout()
+        r_hdr.setContentsMargins(16, 12, 16, 12)
+        self._setup_title_lbl = QLabel()
+        self._setup_title_lbl.setObjectName("CardTitle")
+        r_hdr.addWidget(self._setup_title_lbl)
+        rl.addLayout(r_hdr)
+        rl.addWidget(_divider())
+
+        r_body = QVBoxLayout()
+        r_body.setContentsMargins(16, 16, 16, 16)
+        r_body.setSpacing(12)
+
+        # Step 1
+        s1 = QHBoxLayout()
+        s1.setSpacing(10)
+        s1_badge = QLabel("1")
+        s1_badge.setObjectName("StepBadge")
+        s1_badge.setFixedSize(22, 22)
+        s1_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        s1.addWidget(s1_badge, 0, Qt.AlignmentFlag.AlignTop)
+        s1_txt = QVBoxLayout()
+        s1_txt.setSpacing(2)
+        self._step1_title = QLabel()
+        self._step1_desc = QLabel()
+        self._step1_desc.setObjectName("Muted")
+        s1_txt.addWidget(self._step1_title)
+        s1_txt.addWidget(self._step1_desc)
+        s1.addLayout(s1_txt, 1)
+        r_body.addLayout(s1)
+
+        # Step 2
+        s2 = QHBoxLayout()
+        s2.setSpacing(10)
+        s2_badge = QLabel("2")
+        s2_badge.setObjectName("StepBadge")
+        s2_badge.setFixedSize(22, 22)
+        s2_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        s2.addWidget(s2_badge, 0, Qt.AlignmentFlag.AlignTop)
+        s2_txt = QVBoxLayout()
+        s2_txt.setSpacing(2)
+        self._step2_title = QLabel()
+        self._step2_desc = QLabel()
+        self._step2_desc.setObjectName("Muted")
+        s2_txt.addWidget(self._step2_title)
+        s2_txt.addWidget(self._step2_desc)
+        s2.addLayout(s2_txt, 1)
+        r_body.addLayout(s2)
+
+        r_body.addSpacing(2)
+        r_body.addWidget(_divider())
+        r_body.addSpacing(2)
+
+        self._settings_sec_lbl = QLabel()
+        self._settings_sec_lbl.setObjectName("MutedBold")
+        r_body.addWidget(self._settings_sec_lbl)
+
+        # Sampling rate row
+        fps_row = QHBoxLayout()
+        self._fps_lbl = QLabel()
+        self._fps_lbl.setObjectName("MutedBold")
+        fps_row.addWidget(self._fps_lbl)
+        fps_row.addStretch(1)
+        fps_box = QFrame()
+        fps_box.setObjectName("ValueBox")
+        fb_l = QHBoxLayout(fps_box)
+        fb_l.setContentsMargins(10, 3, 10, 3)
+        self._fps_val_lbl = QLabel("2.0")
+        fb_l.addWidget(self._fps_val_lbl)
+        fps_row.addWidget(fps_box)
+        self._fps_unit_lbl = QLabel("fps")
+        self._fps_unit_lbl.setObjectName("Muted")
+        fps_row.addWidget(self._fps_unit_lbl)
+        r_body.addLayout(fps_row)
+
+        self._fps_slider = QSlider(Qt.Orientation.Horizontal)
+        self._fps_slider.setRange(1, 10)
+        self._fps_slider.setValue(4)
+        self._fps_slider.valueChanged.connect(
+            lambda v: self._fps_val_lbl.setText(f"{v * 0.5:.1f}")
+        )
+        r_body.addWidget(self._fps_slider)
+
+        # Sensitivity row (1..20)
+        sens_row = QHBoxLayout()
+        self._sens_lbl = QLabel()
+        self._sens_lbl.setObjectName("MutedBold")
+        sens_row.addWidget(self._sens_lbl)
+        sens_row.addStretch(1)
+        sens_box = QFrame()
+        sens_box.setObjectName("ValueBox")
+        sb_l = QHBoxLayout(sens_box)
+        sb_l.setContentsMargins(10, 3, 10, 3)
+        self._sens_val_lbl = QLabel("15")
+        sb_l.addWidget(self._sens_val_lbl)
+        sens_row.addWidget(sens_box)
+        sens_cap_lbl = QLabel("/ 20")
+        sens_cap_lbl.setObjectName("Muted")
+        sens_row.addWidget(sens_cap_lbl)
+        r_body.addLayout(sens_row)
+
+        self._sens_slider = QSlider(Qt.Orientation.Horizontal)
+        self._sens_slider.setRange(1, 20)
+        self._sens_slider.setValue(15)
+        self._sens_slider.valueChanged.connect(
+            lambda v: self._sens_val_lbl.setText(str(v))
+        )
+        r_body.addWidget(self._sens_slider)
+
+        # Recognition language readout
+        lang_row = QHBoxLayout()
+        self._rec_lang_lbl = QLabel()
+        self._rec_lang_lbl.setObjectName("Muted")
+        lang_row.addWidget(self._rec_lang_lbl)
+        lang_row.addStretch(1)
+        self._rec_lang_val_lbl = QLabel()
+        lang_row.addWidget(self._rec_lang_val_lbl)
+        r_body.addLayout(lang_row)
+
+        r_body.addStretch(1)
+
+        # Progress bar (visible while extracting)
+        self._progress_bar = QProgressBar()
+        self._progress_bar.setRange(0, 1000)
+        self._progress_bar.setValue(0)
+        self._progress_bar.setTextVisible(False)
+        self._progress_bar.setVisible(False)
+        r_body.addWidget(self._progress_bar)
+
+        self._btn_start = QPushButton()
+        self._btn_start.setObjectName("Primary")
+        self._btn_start.setMinimumHeight(38)
+        self._btn_start.setEnabled(False)
+        self._btn_start.clicked.connect(self._start_extraction)
+        r_body.addWidget(self._btn_start)
+
+        # Running controls (Pause / Stop)
+        self._run_ctrl_row = QWidget()
+        self._run_ctrl_row.setStyleSheet("background: transparent;")
+        rc_l = QHBoxLayout(self._run_ctrl_row)
+        rc_l.setContentsMargins(0, 0, 0, 0)
+        rc_l.setSpacing(6)
+        self._btn_pause = QPushButton()
+        self._btn_pause.clicked.connect(self._toggle_pause)
+        rc_l.addWidget(self._btn_pause)
+        self._btn_stop = QPushButton()
+        self._btn_stop.setObjectName("Danger")
+        self._btn_stop.clicked.connect(self._stop_extraction)
+        rc_l.addWidget(self._btn_stop)
+        self._run_ctrl_row.setVisible(False)
+        r_body.addWidget(self._run_ctrl_row)
+
+        rl.addLayout(r_body, 1)
+        row.addWidget(right)
+        outer.addLayout(row, 1)
+        return page
+
+    # ------------------------------------------------------------------ Screen 2: Review
+    def _build_review_view(self) -> QWidget:
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(22, 18, 22, 18)
+        outer.setSpacing(14)
+
+        # Header row: title left + Export dropdown right
+        hdr_row = QHBoxLayout()
+        hdr_txt = QVBoxLayout()
+        hdr_txt.setSpacing(3)
+        self._review_title_lbl = QLabel()
+        self._review_title_lbl.setObjectName("PageTitle")
+        hdr_txt.addWidget(self._review_title_lbl)
+        self._review_sub_lbl = QLabel()
+        self._review_sub_lbl.setObjectName("PageSubtitle")
+        hdr_txt.addWidget(self._review_sub_lbl)
+        hdr_row.addLayout(hdr_txt, 1)
+
+        self._btn_export = QToolButton()
+        self._btn_export.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._btn_export.setMinimumHeight(34)
+        self._export_menu = QMenu(self)
+        self._act_export_srt = QAction(self._export_menu)
+        self._act_export_srt.triggered.connect(self._export_srt)
+        self._act_export_txt = QAction(self._export_menu)
+        self._act_export_txt.triggered.connect(self._export_txt)
+        self._act_txt_ts = QAction(self._export_menu)
+        self._act_txt_ts.setCheckable(True)
+        self._act_txt_ts.setChecked(False)
+        self._act_txt_ts.toggled.connect(lambda v: setattr(self, "_txt_include_ts", v))
+        self._export_menu.addAction(self._act_export_srt)
+        self._export_menu.addAction(self._act_export_txt)
+        self._export_menu.addSeparator()
+        self._export_menu.addAction(self._act_txt_ts)
+        self._btn_export.setMenu(self._export_menu)
+        hdr_row.addWidget(self._btn_export, 0, Qt.AlignmentFlag.AlignBottom)
+        outer.addLayout(hdr_row)
+
+        # Two cards: Subtitles (left ~62%) | Subtitle inspector (right ~38%)
+        split = QHBoxLayout()
+        split.setSpacing(14)
+
+        left = QFrame()
+        left.setObjectName("Card")
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(0)
+
+        l_top = QHBoxLayout()
+        l_top.setContentsMargins(16, 10, 14, 10)
+        self._subtitles_title_lbl = QLabel()
+        self._subtitles_title_lbl.setObjectName("CardTitle")
+        l_top.addWidget(self._subtitles_title_lbl)
+        l_top.addStretch(1)
+
+        flt_track = QFrame()
+        flt_track.setObjectName("SegTrack")
+        ft_l = QHBoxLayout(flt_track)
+        ft_l.setContentsMargins(3, 3, 3, 3)
+        ft_l.setSpacing(3)
+        self._filter_all_btn = QPushButton()
+        self._filter_all_btn.clicked.connect(lambda: self._set_filter("all"))
+        ft_l.addWidget(self._filter_all_btn)
+        self._filter_check_btn = QPushButton()
+        self._filter_check_btn.clicked.connect(lambda: self._set_filter("check"))
+        ft_l.addWidget(self._filter_check_btn)
+        l_top.addWidget(flt_track)
+        ll.addLayout(l_top)
+        ll.addWidget(_divider())
+
+        # Table header + stacked empty/table
+        self._table_stack = QStackedWidget()
+        self._table = QTableWidget(0, 6)
+        self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._table.verticalHeader().setVisible(False)
+        self._table.verticalHeader().setDefaultSectionSize(32)
+        self._table.setAlternatingRowColors(True)
+        hdr = self._table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        self._table.itemSelectionChanged.connect(self._on_row_select)
+
+        # Empty table page
+        empty_rev = QWidget()
+        empty_rev.setStyleSheet("background: transparent;")
+        er_l = QVBoxLayout(empty_rev)
+        er_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        er_l.setSpacing(10)
+        er_badge = QFrame()
+        er_badge.setObjectName("IconBadge")
+        er_badge.setFixedSize(44, 44)
+        eb_l = QVBoxLayout(er_badge)
+        eb_l.setContentsMargins(0, 0, 0, 0)
+        eb_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._review_icon_lbl = QLabel()
+        eb_l.addWidget(self._review_icon_lbl)
+        er_l.addWidget(er_badge, 0, Qt.AlignmentFlag.AlignCenter)
+
+        self._empty_rev_title = QLabel()
+        self._empty_rev_title.setObjectName("EmptyTitle")
+        er_l.addWidget(self._empty_rev_title, 0, Qt.AlignmentFlag.AlignCenter)
+        self._empty_rev_hint = QLabel()
+        self._empty_rev_hint.setObjectName("Muted")
+        er_l.addWidget(self._empty_rev_hint, 0, Qt.AlignmentFlag.AlignCenter)
+        self._btn_go_extract = QPushButton()
+        self._btn_go_extract.clicked.connect(lambda: self._switch_tab("extract"))
+        er_l.addSpacing(4)
+        er_l.addWidget(self._btn_go_extract, 0, Qt.AlignmentFlag.AlignCenter)
+
+        self._table_stack.addWidget(empty_rev)
+        self._table_stack.addWidget(self._table)
+        ll.addWidget(self._table_stack, 1)
+
+        ll.addWidget(_divider())
+        l_bot = QHBoxLayout()
+        l_bot.setContentsMargins(16, 10, 14, 10)
+        self._counts_lbl = QLabel()
+        self._counts_lbl.setObjectName("Muted")
+        l_bot.addWidget(self._counts_lbl)
+        l_bot.addStretch(1)
+        self._btn_approve_all = QPushButton()
+        self._btn_approve_all.clicked.connect(self._approve_all_flagged)
+        l_bot.addWidget(self._btn_approve_all)
+        ll.addLayout(l_bot)
+        split.addWidget(left, 62)
+
+        # Right card: Subtitle inspector
+        right = QFrame()
+        right.setObjectName("Card")
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(0)
+
+        r_top = QHBoxLayout()
+        r_top.setContentsMargins(16, 12, 16, 12)
+        self._inspector_title_lbl = QLabel()
+        self._inspector_title_lbl.setObjectName("CardTitle")
+        r_top.addWidget(self._inspector_title_lbl)
+        rl.addLayout(r_top)
+        rl.addWidget(_divider())
+
+        self._inspector_stack = QStackedWidget()
+        # Empty inspector page
+        empty_ins = QWidget()
+        empty_ins.setStyleSheet("background: transparent;")
+        ei_l = QVBoxLayout(empty_ins)
+        ei_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ei_l.setSpacing(10)
+        ei_badge = QFrame()
+        ei_badge.setObjectName("IconBadge")
+        ei_badge.setFixedSize(44, 44)
+        eib_l = QVBoxLayout(ei_badge)
+        eib_l.setContentsMargins(0, 0, 0, 0)
+        eib_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._inspect_icon_lbl = QLabel()
+        eib_l.addWidget(self._inspect_icon_lbl)
+        ei_l.addWidget(ei_badge, 0, Qt.AlignmentFlag.AlignCenter)
+
+        self._empty_ins_title = QLabel()
+        self._empty_ins_title.setObjectName("EmptyTitle")
+        ei_l.addWidget(self._empty_ins_title, 0, Qt.AlignmentFlag.AlignCenter)
+        self._empty_ins_hint = QLabel()
+        self._empty_ins_hint.setObjectName("Muted")
+        self._empty_ins_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ei_l.addWidget(self._empty_ins_hint, 0, Qt.AlignmentFlag.AlignCenter)
+        self._inspector_stack.addWidget(empty_ins)
+
+        # Populated inspector page
+        ins = QWidget()
+        ins.setStyleSheet("background: transparent;")
+        il = QVBoxLayout(ins)
+        il.setContentsMargins(16, 14, 16, 14)
+        il.setSpacing(10)
+
+        self._thumb_label = QLabel()
+        self._thumb_label.setObjectName("ThumbBox")
+        self._thumb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._thumb_label.setMinimumHeight(108)
+        il.addWidget(self._thumb_label)
+
+        self._reason_label = QLabel("")
+        self._reason_label.setWordWrap(True)
+        il.addWidget(self._reason_label)
+
+        ts_grid = QGridLayout()
+        ts_grid.setSpacing(6)
+        self._start_lbl = QLabel()
+        self._start_lbl.setObjectName("Muted")
+        ts_grid.addWidget(self._start_lbl, 0, 0)
+        self._edit_start = QLineEdit()
+        ts_grid.addWidget(self._edit_start, 0, 1)
+        self._end_lbl = QLabel()
+        self._end_lbl.setObjectName("Muted")
+        ts_grid.addWidget(self._end_lbl, 0, 2)
+        self._edit_end = QLineEdit()
+        ts_grid.addWidget(self._edit_end, 0, 3)
+        il.addLayout(ts_grid)
+
+        self._edit_text = QTextEdit()
+        il.addWidget(self._edit_text, 1)
+
+        btns = QGridLayout()
+        btns.setSpacing(6)
+        self._btn_approve_next = QPushButton()
+        self._btn_approve_next.setObjectName("ApproveBtn")
+        self._btn_approve_next.setStyleSheet(
+            "QPushButton { background-color: #16a34a; color: #ffffff; border: none; "
+            "border-radius: 7px; padding: 6px 14px; font-weight: bold; } "
+            "QPushButton:hover { background-color: #15803d; } "
+            "QPushButton:disabled { background-color: #27272a; color: #71717a; border: none; }"
+        )
+        self._btn_approve_next.clicked.connect(self._approve_and_next)
+        btns.addWidget(self._btn_approve_next, 0, 0)
+        self._btn_save_edit = QPushButton()
+        self._btn_save_edit.clicked.connect(self._save_current_edit)
+        btns.addWidget(self._btn_save_edit, 0, 1)
+        self._btn_delete = QPushButton()
+        self._btn_delete.setObjectName("Danger")
+        self._btn_delete.setStyleSheet(
+            "QPushButton { background-color: #dc2626; color: #ffffff; border: none; "
+            "border-radius: 7px; padding: 6px 14px; font-weight: bold; } "
+            "QPushButton:hover { background-color: #b91c1c; }"
+        )
+        self._btn_delete.clicked.connect(self._delete_current)
+        btns.addWidget(self._btn_delete, 1, 0)
+        self._btn_jump = QPushButton()
+        self._btn_jump.clicked.connect(self._jump_to_selected_frame)
+        btns.addWidget(self._btn_jump, 1, 1)
+        il.addLayout(btns)
+
+        self._inspector_stack.addWidget(ins)
+        rl.addWidget(self._inspector_stack, 1)
+        split.addWidget(right, 38)
+
+        outer.addLayout(split, 1)
+        return page
+
+    # ------------------------------------------------------------------ State & Theme
+    def _repolish(self, widget: QWidget) -> None:
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+
+    def _switch_tab(self, name: str) -> None:
+        self._active_tab = name
+        if name == "extract":
+            self._stack.setCurrentIndex(0)
+            self._nav_extract_btn.setObjectName("SegBtnActive")
+            self._nav_review_btn.setObjectName("SegBtn")
+            self._footer_right.setText(self._t("footer_extract_right"))
+        else:
+            self._stack.setCurrentIndex(1)
+            self._nav_review_btn.setObjectName("SegBtnActive")
+            self._nav_extract_btn.setObjectName("SegBtn")
+            self._footer_right.setText(self._t("footer_review_right"))
+        self._repolish(self._nav_extract_btn)
+        self._repolish(self._nav_review_btn)
+        self._update_footer_left()
+
+    def _set_filter(self, mode: str) -> None:
+        self._filter_mode = mode
+        self._update_filter_buttons()
+        self._refresh_table()
+
+    def _update_filter_buttons(self) -> None:
+        if self._filter_mode == "all":
+            self._filter_all_btn.setObjectName("SegBtnActive")
+            self._filter_check_btn.setObjectName("SegBtn")
+        else:
+            self._filter_all_btn.setObjectName("SegBtn")
+            self._filter_check_btn.setObjectName("SegBtnActive")
+        self._repolish(self._filter_all_btn)
+        self._repolish(self._filter_check_btn)
+
+    def _set_enhance_decoding(self, enabled: bool) -> None:
+        if not enabled:
+            self._enhance_decoding = False
+            self._enhance_spinner.stop()
+            self._enhance_status_lbl.setText("")
+            self._update_enhance_buttons()
+            return
+
+        # Run isolated GPU driver health check with spinning ring indicator
+        if self._enhance_worker is not None and self._enhance_worker.isRunning():
+            return
+        self._enhance_status_lbl.setText("")
+        self._enhance_spinner.start()
+        self._btn_enhance_on.setEnabled(False)
+        self._btn_enhance_off.setEnabled(False)
+
+        self._enhance_worker = _EnhanceCheckWorker(self)
+        self._enhance_worker.result.connect(self._on_enhance_check_done)
+        self._enhance_worker.start()
+
+    def _on_enhance_check_done(self, ok: bool, message: str) -> None:
+        self._enhance_spinner.stop()
+        self._btn_enhance_on.setEnabled(True)
+        self._btn_enhance_off.setEnabled(True)
+        if ok:
+            self._enhance_decoding = True
+            self._enhance_status_lbl.setText("✔️")
+        else:
+            self._enhance_decoding = False
+            self._enhance_status_lbl.setText("✖️")
+            self._toast.show_error(message)
+        self._update_enhance_buttons()
+
+    def _update_enhance_buttons(self) -> None:
+        if self._enhance_decoding:
+            self._btn_enhance_on.setObjectName("SegBtnActive")
+            self._btn_enhance_off.setObjectName("SegBtn")
+        else:
+            self._btn_enhance_off.setObjectName("SegBtnActive")
+            self._btn_enhance_on.setObjectName("SegBtn")
+        self._repolish(self._btn_enhance_off)
+        self._repolish(self._btn_enhance_on)
+
+    def _set_theme(self, theme: str) -> None:
         if theme != self._theme:
             self._theme = theme
-            self._apply_theme(rebuild_menu=rebuild_menu)
+            self._apply_theme()
 
-    def _toggle_theme(self) -> None:
-        self._set_theme("light" if self._theme == "dark" else "dark")
+    def _style_lang_popup(self) -> None:
+        """Force the QComboBox dropdown popup list to match the active theme on Linux/Qt6."""
+        p = _THEMES[self._theme]
+        view = self._lang_combo.view()
+        if view is not None:
+            view.setAutoFillBackground(True)
+            view.setStyleSheet(
+                f"QListView {{ background-color: {p['card']}; color: {p['text']}; "
+                f"border: 1px solid {p['border']}; outline: none; padding: 4px; }}"
+                f"QListView::item {{ background-color: {p['card']}; color: {p['text']}; "
+                f"padding: 6px 10px; min-height: 22px; }}"
+                f"QListView::item:hover, QListView::item:selected {{ "
+                f"background-color: {p['elev_hover']}; color: {p['text']}; }}"
+            )
+            parent = view.parentWidget()
+            if parent is not None:
+                parent.setStyleSheet(
+                    f"background-color: {p['card']}; border: 1px solid {p['border']};"
+                )
 
-    def _apply_theme(self, *, rebuild_menu: bool = True) -> None:
+    def _apply_theme(self) -> None:
         app = QApplication.instance()
         if app is not None:
             app.setStyleSheet(_build_stylesheet(self._theme))
+        p = _THEMES[self._theme]
         self._roi_canvas.set_theme(self._theme == "dark")
-        fg = _THEMES[self._theme]["text"]
-        self._btn_options.setIcon(_make_gear_icon(fg, size=20))
-        if rebuild_menu:
-            self._rebuild_options_menu()
-        elif hasattr(self, "_theme_bulb_lbl"):
-            self._theme_bulb_lbl.setPixmap(
-                _make_bulb_icon(lit=(self._theme == "light"), color_hex=fg, size=20).pixmap(20, 20)
-            )
+        self._style_lang_popup()
+
+        # Update segmented appearance buttons inside Settings popover
+        if self._theme == "dark":
+            self._btn_theme_dark.setObjectName("SegBtnActive")
+            self._btn_theme_light.setObjectName("SegBtn")
+        else:
+            self._btn_theme_light.setObjectName("SegBtnActive")
+            self._btn_theme_dark.setObjectName("SegBtn")
+        self._repolish(self._btn_theme_dark)
+        self._repolish(self._btn_theme_light)
+        self._update_enhance_buttons()
+
+        # Crisp monochrome vector icons
+        self._video_icon_lbl.setPixmap(_make_vector_icon("video", p["text_2"], 20).pixmap(20, 20))
+        self._review_icon_lbl.setPixmap(
+            _make_vector_icon("subtitles", p["text_2"], 20).pixmap(20, 20)
+        )
+        self._inspect_icon_lbl.setPixmap(_make_vector_icon("search", p["text_2"], 20).pixmap(20, 20))
+        self._btn_reset.setIcon(_make_vector_icon("reset", p["text_2"], 14))
+        self._btn_export.setIcon(_make_vector_icon("export", p["text"], 14))
+        self._btn_export.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._refresh_table()
 
     def _apply_translations(self) -> None:
         self.setWindowTitle(self._t("app_title"))
         self._brand_lbl.setText(self._t("brand"))
-        self._btn_open.setText(self._t("open_video"))
-        self._btn_load.setText(self._t("load_session"))
-        self._btn_save.setText(self._t("save_session"))
-        self._rebuild_options_menu()
-        if not self._video_path:
-            self._video_label.setText(self._t("no_video"))
-        self._tab_btn_extract.setText(self._t("tab_extract"))
-        self._tab_btn_review.setText(self._t("tab_review"))
+        self._nav_extract_btn.setText(f"1  {self._t('tab_extract')}")
+        self._nav_review_btn.setText(f"2  {self._t('tab_review')}")
+        self._btn_session.setText(f"{self._t('session_btn')}  ⌄")
+        self._act_open_session.setText(self._t("open_session"))
+        self._act_save_session.setText(self._t("save_session"))
+        self._btn_settings.setText(f"{self._t('settings_btn')}  ⌄")
 
-        # Extract view
-        self._controls_title_lbl.setText(self._t("controls_title"))
-        self._fps_lbl.setText(self._t("sampling_fps"))
-        self._fps_hint_lbl.setText(self._t("sampling_fps_hint"))
+        # Settings popover
+        self._appearance_lbl.setText(self._t("appearance_label"))
+        self._btn_theme_dark.setText(f"{self._t('theme_dark')}  {self._t('theme_dark_default')}")
+        self._btn_theme_light.setText(self._t("theme_light"))
+        self._lang_title_lbl.setText(self._t("language_label"))
+        self._enhance_lbl.setText(self._t("enhance_decoding_label"))
+        self._enhance_hint_lbl.setText(self._t("enhance_decoding_hint"))
+        self._btn_enhance_off.setText(self._t("enhance_off"))
+        self._btn_enhance_on.setText(self._t("enhance_on"))
+
+        # Extract screen
+        self._extract_title_lbl.setText(self._t("extract_title"))
+        self._extract_sub_lbl.setText(self._t("extract_subtitle"))
+        self._preview_title_lbl.setText(self._t("video_preview_title"))
+        if not self._video_path:
+            self._preview_file_lbl.setText(self._t("no_file_selected"))
+        self._empty_video_title.setText(self._t("no_video_loaded"))
+        self._empty_video_hint.setText(self._t("empty_video_hint"))
+        self._btn_open_video.setText(self._t("open_video"))
+        self._btn_reset.setText(self._t("reset_region"))
+        self._setup_title_lbl.setText(self._t("setup_title"))
+        self._step1_title.setText(self._t("step1_title"))
+        self._step1_desc.setText(self._t("step1_desc"))
+        self._step2_title.setText(self._t("step2_title"))
+        self._step2_desc.setText(self._t("step2_desc"))
+        self._settings_sec_lbl.setText(self._t("settings_section"))
+        self._fps_lbl.setText(self._t("sampling_rate"))
+        self._fps_unit_lbl.setText(self._t("fps_unit"))
         self._sens_lbl.setText(self._t("sensitivity"))
-        self._sens_hint_lbl.setText(self._t("sensitivity_hint"))
-        self._auto_info_lbl.setText(self._t("auto_info"))
-        self._btn_start.setText(self._t("start_extraction"))
+        self._rec_lang_lbl.setText(self._t("recognition_lang"))
+        self._rec_lang_val_lbl.setText(self._t("recognition_lang_val"))
+        self._btn_start.setText(f"▷  {self._t('start_extraction')}")
         self._btn_pause.setText(self._t("resume") if self._is_paused else self._t("pause"))
         self._btn_stop.setText(self._t("stop"))
-        self._btn_reset.setText(self._t("reset_box"))
-        if self._worker is None or not self._worker.isRunning():
-            if self._last_done_stats is not None:
-                s = self._last_done_stats
-                self._status_lbl.setText(
-                    self._t(
-                        "done_status",
-                        elapsed=f"{s.elapsed_sec:.1f}",
-                        found=len(self._segments),
-                        flagged=sum(1 for seg in self._segments if seg.status == ReviewStatus.NEEDS_REVIEW),
-                        skip=f"{s.skip_rate_pct:.0f}",
-                    )
-                )
-            else:
-                self._status_lbl.setText(self._t("ready_status"))
+        self._roi_canvas.set_texts("", self._t("roi_badge"))
 
-        self._roi_canvas.set_texts(self._t("roi_placeholder"), self._t("roi_badge"))
-
-        # Review view
+        # Review screen
+        self._review_title_lbl.setText(self._t("review_title"))
+        self._review_sub_lbl.setText(self._t("review_subtitle"))
+        self._btn_export.setText(f" {self._t('export_btn')}  ⌄")
+        self._act_export_srt.setText(self._t("export_srt"))
+        self._act_export_txt.setText(self._t("export_txt"))
+        self._act_txt_ts.setText(self._t("txt_timestamps"))
+        self._subtitles_title_lbl.setText(self._t("subtitles_title"))
         self._filter_all_btn.setText(self._t("filter_all"))
-        self._btn_approve_all.setText(self._t("approve_all"))
-        self._txt_timestamps_cb.setText(self._t("txt_timestamps"))
-        self._btn_export_txt.setText(self._t("export_txt"))
-        self._btn_export_srt.setText(self._t("export_srt"))
         self._table.setHorizontalHeaderLabels(
             [
                 self._t("col_index"),
@@ -810,327 +1629,60 @@ class HardSubApp(QMainWindow):
                 self._t("col_text"),
             ]
         )
-        self._verify_title_lbl.setText(self._t("verify_title"))
+        self._empty_rev_title.setText(self._t("empty_review_title"))
+        self._empty_rev_hint.setText(self._t("empty_review_hint"))
+        self._btn_go_extract.setText(f"←  {self._t('go_to_extract')}")
+        self._btn_approve_all.setText(self._t("approve_all"))
+        self._inspector_title_lbl.setText(self._t("inspector_title"))
+        self._empty_ins_title.setText(self._t("empty_inspector_title"))
+        self._empty_ins_hint.setText(self._t("empty_inspector_hint"))
         self._start_lbl.setText(self._t("start_label"))
         self._end_lbl.setText(self._t("end_label"))
-        self._btn_approve_next.setText(self._t("approve_next"))
+        self._btn_approve_next.setText(self._t("approve_next").replace("&", "&&"))
         self._btn_save_edit.setText(self._t("save_edit"))
         self._btn_delete.setText(self._t("delete_btn"))
         self._btn_jump.setText(self._t("jump_frame"))
-        if self._selected_seg_idx is None:
-            self._thumb_label.setText(self._t("thumb_placeholder"))
+
+        self._footer_right.setText(
+            self._t("footer_extract_right")
+            if self._active_tab == "extract"
+            else self._t("footer_review_right")
+        )
+        self._update_footer_left()
         self._refresh_table()
 
-    # ------------------------------------------------------------------ View 1: Extract
-    def _build_extract_view(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
-
-        row = QHBoxLayout()
-        row.setSpacing(10)
-
-        left = QFrame()
-        left.setObjectName("Card")
-        left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(8, 8, 8, 8)
-        left_layout.setSpacing(8)
-
-        self._roi_canvas = ROICanvas()
-        left_layout.addWidget(self._roi_canvas, 1)
-
-        scrub = QHBoxLayout()
-        scrub.setSpacing(8)
-        self._scrub_time_lbl = QLabel("00:00:00")
-        self._scrub_time_lbl.setMinimumWidth(76)
-        scrub.addWidget(self._scrub_time_lbl)
-
-        self._scrub_slider = QSlider(Qt.Orientation.Horizontal)
-        self._scrub_slider.setRange(0, 100)
-        self._scrub_slider.valueChanged.connect(self._on_scrub_change)
-        scrub.addWidget(self._scrub_slider, 1)
-
-        self._btn_reset = QPushButton()
-        self._btn_reset.clicked.connect(
-            lambda: self._roi_canvas.set_roi(ROIRect(x=0.06, y=0.78, w=0.88, h=0.17))
-        )
-        scrub.addWidget(self._btn_reset)
-        left_layout.addLayout(scrub)
-
-        row.addWidget(left, 1)
-
-        right = QFrame()
-        right.setObjectName("Card")
-        right.setFixedWidth(296)
-        rl = QVBoxLayout(right)
-        rl.setContentsMargins(16, 16, 16, 16)
-        rl.setSpacing(10)
-
-        self._controls_title_lbl = QLabel()
-        self._controls_title_lbl.setObjectName("SectionTitle")
-        rl.addWidget(self._controls_title_lbl)
-
-        # Control 1: Sampling FPS
-        fps_hdr = QHBoxLayout()
-        self._fps_lbl = QLabel()
-        fps_hdr.addWidget(self._fps_lbl)
-        fps_hdr.addStretch()
-        self._fps_val_lbl = QLabel("2.0")
-        self._fps_val_lbl.setObjectName("ValueAccent")
-        fps_hdr.addWidget(self._fps_val_lbl)
-        rl.addLayout(fps_hdr)
-
-        self._fps_slider = QSlider(Qt.Orientation.Horizontal)
-        self._fps_slider.setRange(1, 10)  # * 0.5 -> 0.5 .. 5.0
-        self._fps_slider.setValue(4)
-        self._fps_slider.valueChanged.connect(
-            lambda v: self._fps_val_lbl.setText(f"{v * 0.5:.1f}")
-        )
-        rl.addWidget(self._fps_slider)
-
-        self._fps_hint_lbl = QLabel()
-        self._fps_hint_lbl.setObjectName("Muted")
-        self._fps_hint_lbl.setWordWrap(True)
-        rl.addWidget(self._fps_hint_lbl)
-
-        divider = QFrame()
-        divider.setObjectName("Divider")
-        divider.setFixedHeight(1)
-        rl.addSpacing(4)
-        rl.addWidget(divider)
-        rl.addSpacing(4)
-
-        # Control 2: Sensitivity (1..20 capped at 20)
-        sens_hdr = QHBoxLayout()
-        self._sens_lbl = QLabel()
-        sens_hdr.addWidget(self._sens_lbl)
-        sens_hdr.addStretch()
-        self._sens_val_lbl = QLabel("15 / 20")
-        self._sens_val_lbl.setObjectName("ValueAccent")
-        sens_hdr.addWidget(self._sens_val_lbl)
-        rl.addLayout(sens_hdr)
-
-        self._sens_slider = QSlider(Qt.Orientation.Horizontal)
-        self._sens_slider.setRange(1, 20)
-        self._sens_slider.setValue(15)
-        self._sens_slider.valueChanged.connect(
-            lambda v: self._sens_val_lbl.setText(f"{v} / 20")
-        )
-        rl.addWidget(self._sens_slider)
-
-        self._sens_hint_lbl = QLabel()
-        self._sens_hint_lbl.setObjectName("Muted")
-        self._sens_hint_lbl.setWordWrap(True)
-        rl.addWidget(self._sens_hint_lbl)
-
-        info = QFrame()
-        info.setObjectName("InfoBox")
-        il = QVBoxLayout(info)
-        il.setContentsMargins(12, 10, 12, 10)
-        self._auto_info_lbl = QLabel()
-        self._auto_info_lbl.setObjectName("Muted")
-        self._auto_info_lbl.setWordWrap(True)
-        il.addWidget(self._auto_info_lbl)
-        rl.addSpacing(4)
-        rl.addWidget(info)
-
-        rl.addStretch()
-
-        self._btn_start = QPushButton()
-        self._btn_start.setObjectName("Primary")
-        self._btn_start.setMinimumHeight(40)
-        self._btn_start.clicked.connect(self._start_extraction)
-        rl.addWidget(self._btn_start)
-
-        ctrl_row = QHBoxLayout()
-        ctrl_row.setSpacing(6)
-        self._btn_pause = QPushButton()
-        self._btn_pause.setEnabled(False)
-        self._btn_pause.clicked.connect(self._toggle_pause)
-        ctrl_row.addWidget(self._btn_pause)
-
-        self._btn_stop = QPushButton()
-        self._btn_stop.setObjectName("Danger")
-        self._btn_stop.setEnabled(False)
-        self._btn_stop.clicked.connect(self._stop_extraction)
-        ctrl_row.addWidget(self._btn_stop)
-        rl.addLayout(ctrl_row)
-
-        row.addWidget(right)
-        layout.addLayout(row, 1)
-
-        prog = QFrame()
-        prog.setObjectName("Card")
-        pl = QVBoxLayout(prog)
-        pl.setContentsMargins(12, 10, 12, 10)
-        pl.setSpacing(6)
-
-        self._progress_bar = QProgressBar()
-        self._progress_bar.setRange(0, 1000)
-        self._progress_bar.setValue(0)
-        self._progress_bar.setTextVisible(False)
-        pl.addWidget(self._progress_bar)
-
-        self._status_lbl = QLabel()
-        self._status_lbl.setObjectName("Muted")
-        pl.addWidget(self._status_lbl)
-
-        layout.addWidget(prog)
-        return page
-
-    # ------------------------------------------------------------------ View 2: Review
-    def _build_review_view(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
-
-        toolbar = QFrame()
-        toolbar.setObjectName("Card")
-        tb = QHBoxLayout(toolbar)
-        tb.setContentsMargins(10, 8, 10, 8)
-        tb.setSpacing(6)
-
-        self._filter_all_btn = QPushButton()
-        self._filter_all_btn.clicked.connect(lambda: self._set_filter("all"))
-        tb.addWidget(self._filter_all_btn)
-
-        self._filter_check_btn = QPushButton()
-        self._filter_check_btn.clicked.connect(lambda: self._set_filter("check"))
-        tb.addWidget(self._filter_check_btn)
-        self._update_filter_buttons()
-
-        tb.addSpacing(8)
-        self._counts_lbl = QLabel()
-        self._counts_lbl.setObjectName("Muted")
-        tb.addWidget(self._counts_lbl)
-        tb.addStretch()
-
-        self._btn_approve_all = QPushButton()
-        self._btn_approve_all.clicked.connect(self._approve_all_flagged)
-        tb.addWidget(self._btn_approve_all)
-
-        self._txt_timestamps_cb = QCheckBox()
-        tb.addWidget(self._txt_timestamps_cb)
-
-        self._btn_export_txt = QPushButton()
-        self._btn_export_txt.clicked.connect(self._export_txt)
-        tb.addWidget(self._btn_export_txt)
-
-        self._btn_export_srt = QPushButton()
-        self._btn_export_srt.setObjectName("Primary")
-        self._btn_export_srt.clicked.connect(self._export_srt)
-        tb.addWidget(self._btn_export_srt)
-
-        layout.addWidget(toolbar)
-
-        split = QHBoxLayout()
-        split.setSpacing(10)
-
-        self._table = QTableWidget(0, 6)
-        self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self._table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self._table.verticalHeader().setVisible(False)
-        self._table.verticalHeader().setDefaultSectionSize(30)
-        hdr = self._table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
-        self._table.itemSelectionChanged.connect(self._on_row_select)
-        split.addWidget(self._table, 3)
-
-        editor = QFrame()
-        editor.setObjectName("Card")
-        el = QVBoxLayout(editor)
-        el.setContentsMargins(14, 14, 14, 14)
-        el.setSpacing(8)
-
-        self._verify_title_lbl = QLabel()
-        self._verify_title_lbl.setObjectName("SectionTitle")
-        el.addWidget(self._verify_title_lbl)
-
-        self._thumb_label = QLabel()
-        self._thumb_label.setObjectName("ThumbBox")
-        self._thumb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._thumb_label.setMinimumHeight(112)
-        el.addWidget(self._thumb_label)
-
-        self._reason_label = QLabel("")
-        self._reason_label.setWordWrap(True)
-        el.addWidget(self._reason_label)
-
-        ts_grid = QGridLayout()
-        ts_grid.setSpacing(6)
-        self._start_lbl = QLabel()
-        ts_grid.addWidget(self._start_lbl, 0, 0)
-        self._edit_start = QLineEdit()
-        ts_grid.addWidget(self._edit_start, 0, 1)
-        self._end_lbl = QLabel()
-        ts_grid.addWidget(self._end_lbl, 0, 2)
-        self._edit_end = QLineEdit()
-        ts_grid.addWidget(self._edit_end, 0, 3)
-        el.addLayout(ts_grid)
-
-        self._edit_text = QTextEdit()
-        el.addWidget(self._edit_text, 1)
-
-        btns = QGridLayout()
-        btns.setSpacing(6)
-        self._btn_approve_next = QPushButton()
-        self._btn_approve_next.setObjectName("Primary")
-        self._btn_approve_next.clicked.connect(self._approve_and_next)
-        btns.addWidget(self._btn_approve_next, 0, 0)
-
-        self._btn_save_edit = QPushButton()
-        self._btn_save_edit.clicked.connect(self._save_current_edit)
-        btns.addWidget(self._btn_save_edit, 0, 1)
-
-        self._btn_delete = QPushButton()
-        self._btn_delete.setObjectName("Danger")
-        self._btn_delete.clicked.connect(self._delete_current)
-        btns.addWidget(self._btn_delete, 1, 0)
-
-        self._btn_jump = QPushButton()
-        self._btn_jump.clicked.connect(self._jump_to_selected_frame)
-        btns.addWidget(self._btn_jump, 1, 1)
-        el.addLayout(btns)
-
-        split.addWidget(editor, 2)
-        layout.addLayout(split, 1)
-        return page
-
-    def _set_filter(self, mode: str) -> None:
-        self._filter_mode = mode
-        self._update_filter_buttons()
-        self._refresh_table()
-
-    def _update_filter_buttons(self) -> None:
-        if self._filter_mode == "all":
-            self._filter_all_btn.setObjectName("TabActive")
-            self._filter_check_btn.setObjectName("")
+    def _update_footer_left(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            return
+        if self._last_done_stats is not None:
+            s = self._last_done_stats
+            flagged = sum(1 for seg in self._segments if seg.status == ReviewStatus.NEEDS_REVIEW)
+            self._footer_left.setText(
+                "•  "
+                + self._t(
+                    "done_status",
+                    elapsed=f"{s.elapsed_sec:.1f}",
+                    found=len(self._segments),
+                    flagged=flagged,
+                    skip=f"{s.skip_rate_pct:.0f}",
+                )
+            )
+        elif self._active_tab == "review" and not self._segments:
+            self._footer_left.setText(f"•  {self._t('status_no_subtitles')}")
+        elif not self._video_path:
+            self._footer_left.setText(f"•  {self._t('status_no_video')}")
         else:
-            self._filter_all_btn.setObjectName("")
-            self._filter_check_btn.setObjectName("FilterAmber")
-        for b in (self._filter_all_btn, self._filter_check_btn):
-            b.style().unpolish(b)
-            b.style().polish(b)
+            self._footer_left.setText(f"•  {Path(self._video_path).name}")
 
     def _update_approve_buttons(self) -> None:
-        """Disable Approve All when nothing needs approval; disable Approve & Next on already-approved rows."""
         flagged = sum(1 for s in self._segments if s.status == ReviewStatus.NEEDS_REVIEW)
         self._btn_approve_all.setEnabled(flagged > 0)
-
-        can_approve_row = False
+        can_approve = False
         if self._selected_seg_idx is not None and 0 <= self._selected_seg_idx < len(self._segments):
-            can_approve_row = (
+            can_approve = (
                 self._segments[self._selected_seg_idx].status == ReviewStatus.NEEDS_REVIEW
             )
-        self._btn_approve_next.setEnabled(can_approve_row)
+        self._btn_approve_next.setEnabled(can_approve)
 
     # ------------------------------------------------------------------ Video Loading
     def _open_video(self) -> None:
@@ -1152,15 +1704,18 @@ class HardSubApp(QMainWindow):
         self._video_path = path
         self._video_info = info
         dur = _format_duration_short(info.duration_ms)
-        self._video_label.setText(
-            f"{Path(path).name}  ·  {info.width}×{info.height}  ·  {info.fps:.2f} fps  ·  {dur}"
+        self._preview_file_lbl.setText(
+            f"{Path(path).name} · {info.width}×{info.height} · {dur}"
         )
+        self._preview_stack.setCurrentIndex(1)
+        self._btn_start.setEnabled(True)
         self._scrub_slider.blockSignals(True)
         self._scrub_slider.setRange(0, max(1, info.duration_ms))
         preview_ms = min(info.duration_ms // 10, 10_000) if info.duration_ms else 0
         self._scrub_slider.setValue(preview_ms)
         self._scrub_slider.blockSignals(False)
         self._show_preview_at(preview_ms)
+        self._update_footer_left()
         self._switch_tab("extract")
 
     def _on_scrub_change(self, value: int) -> None:
@@ -1179,11 +1734,9 @@ class HardSubApp(QMainWindow):
 
     # ------------------------------------------------------------------ Extraction
     def _build_config(self) -> ExtractionConfig:
-        sample_fps = max(0.5, min(5.0, self._fps_slider.value() * 0.5))
-        sensitivity = max(1, min(20, self._sens_slider.value()))
         return ExtractionConfig(
-            sample_fps=sample_fps,
-            change_threshold=_sensitivity_to_threshold(sensitivity),
+            sample_fps=max(0.5, min(5.0, self._fps_slider.value() * 0.5)),
+            change_threshold=_sensitivity_to_threshold(self._sens_slider.value()),
             similarity_threshold=84.0,
             ambiguous_similarity_low=60.0,
             confidence_threshold=0.80,
@@ -1195,6 +1748,7 @@ class HardSubApp(QMainWindow):
             roi=self._roi_canvas.roi,
             save_thumbnails=True,
             refine_timestamps=True,
+            enhance_decoding=self._enhance_decoding,
         )
 
     def _start_extraction(self) -> None:
@@ -1211,12 +1765,13 @@ class HardSubApp(QMainWindow):
         self._pause_event.clear()
         self._is_paused = False
         self._last_done_stats = None
-        self._btn_start.setEnabled(False)
-        self._btn_pause.setEnabled(True)
+        self._btn_start.setVisible(False)
+        self._progress_bar.setVisible(True)
+        self._progress_bar.setValue(0)
+        self._run_ctrl_row.setVisible(True)
         self._btn_pause.setText(self._t("pause"))
         self._btn_stop.setEnabled(True)
-        self._progress_bar.setValue(0)
-        self._status_lbl.setText(self._t("loading_ocr"))
+        self._footer_left.setText(f"•  {self._t('loading_ocr')}")
 
         self._worker = _ExtractWorker(
             self._video_path, config, self._stop_event, self._pause_event
@@ -1241,7 +1796,7 @@ class HardSubApp(QMainWindow):
         self._pause_event.clear()
         self._is_paused = False
         self._btn_stop.setEnabled(False)
-        self._status_lbl.setText(self._t("stopping_status"))
+        self._footer_left.setText(f"•  {self._t('stopping_status')}")
 
     def _on_progress(self, stats: ExtractionStats) -> None:
         frac = (
@@ -1254,8 +1809,9 @@ class HardSubApp(QMainWindow):
         if frac > 0.01 and stats.elapsed_sec > 0.5:
             eta_sec = max(0, int(stats.elapsed_sec * (1.0 - frac) / frac))
             eta_str = f"{eta_sec // 60:02d}:{eta_sec % 60:02d}"
-        self._status_lbl.setText(
-            self._t(
+        self._footer_left.setText(
+            "•  "
+            + self._t(
                 "progress_status",
                 curr=_format_duration_short(stats.current_ms),
                 total=_format_duration_short(stats.total_duration_ms),
@@ -1263,44 +1819,38 @@ class HardSubApp(QMainWindow):
                 skip=f"{stats.skip_rate_pct:.0f}",
                 eta=eta_str,
             )
+            + f" · Q:{stats.queue_depth} · {stats.accel_label}"
         )
 
+    def _finish_run_ui(self) -> None:
+        self._run_ctrl_row.setVisible(False)
+        self._progress_bar.setVisible(False)
+        self._btn_start.setVisible(True)
+        self._btn_start.setEnabled(bool(self._video_path))
+        self._btn_stop.setEnabled(True)
+
     def _on_done(self, segments: list[SubtitleSegment], stats: ExtractionStats) -> None:
-        self._btn_start.setEnabled(True)
-        self._btn_pause.setEnabled(False)
-        self._btn_pause.setText(self._t("pause"))
-        self._btn_stop.setEnabled(False)
-        self._progress_bar.setValue(1000)
+        self._finish_run_ui()
         for seg in segments:
             seg.status = _normalize_status(seg.status)
         self._segments = segments
         self._last_done_stats = stats
         self._refresh_table()
-        self._status_lbl.setText(
-            self._t(
-                "done_status",
-                elapsed=f"{stats.elapsed_sec:.1f}",
-                found=stats.segments_found,
-                flagged=stats.flagged_count,
-                skip=f"{stats.skip_rate_pct:.0f}",
-            )
-        )
+        self._update_footer_left()
         self._switch_tab("review")
 
     def _on_error(self, message: str) -> None:
-        self._btn_start.setEnabled(True)
-        self._btn_pause.setEnabled(False)
-        self._btn_pause.setText(self._t("pause"))
-        self._btn_stop.setEnabled(False)
-        self._status_lbl.setText(self._t("error_status", message=message))
+        self._finish_run_ui()
+        self._footer_left.setText(f"•  {self._t('error_status', message=message)}")
         QMessageBox.critical(self, self._t("dlg_extract_error"), message)
 
-    # ------------------------------------------------------------------ Review & Approval
+    # ------------------------------------------------------------------ Review & Inspector
     def _status_text(self, status: ReviewStatus) -> str:
-        norm = _normalize_status(status)
-        if norm == ReviewStatus.NEEDS_REVIEW:
-            return self._t("status_to_check")
-        return self._t("status_approved")
+        return (
+            self._t("status_to_check")
+            if _normalize_status(status) == ReviewStatus.NEEDS_REVIEW
+            else self._t("status_approved")
+        )
 
     def _refresh_table(self) -> None:
         prev_seg_idx = self._selected_seg_idx
@@ -1312,7 +1862,9 @@ class HardSubApp(QMainWindow):
         review_only = self._filter_mode == "check"
         total = len(self._segments)
         flagged = sum(1 for s in self._segments if s.status == ReviewStatus.NEEDS_REVIEW)
-        approved = sum(1 for s in self._segments if _normalize_status(s.status) == ReviewStatus.APPROVED)
+        approved = sum(
+            1 for s in self._segments if _normalize_status(s.status) == ReviewStatus.APPROVED
+        )
         self._filter_check_btn.setText(self._t("filter_to_check", count=flagged))
         self._counts_lbl.setText(
             self._t("counts_label", total=total, flagged=flagged, approved=approved)
@@ -1338,29 +1890,33 @@ class HardSubApp(QMainWindow):
             if seg.status == ReviewStatus.NEEDS_REVIEW:
                 bg_color, fg_color = QColor(p["amber_bg"]), QColor(p["amber_fg"])
             else:
-                # Calm Apple-style neutral row for Approved items; green accent on status cell only
-                bg_color = QColor(p["surface"] if r % 2 == 0 else p["alt2"])
+                bg_color = QColor(p["card"] if r % 2 == 0 else p["inner"])
                 fg_color = QColor(p["text"])
 
             for col, text in enumerate(vals):
                 item = QTableWidgetItem(text)
-                if col < 5:
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                else:
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+                item.setTextAlignment(
+                    Qt.AlignmentFlag.AlignCenter
+                    if col < 5
+                    else (Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+                )
                 item.setBackground(bg_color)
-                if seg.status == ReviewStatus.APPROVED and col == 4:
-                    item.setForeground(QColor(p["green_fg"]))
-                else:
-                    item.setForeground(fg_color)
+                item.setForeground(
+                    QColor(p["green_fg"])
+                    if seg.status == ReviewStatus.APPROVED and col == 4
+                    else fg_color
+                )
                 self._table.setItem(r, col, item)
 
             if prev_seg_idx == idx:
                 row_to_select = r
 
         self._table.blockSignals(False)
+        self._table_stack.setCurrentIndex(1 if self._table.rowCount() > 0 else 0)
         if row_to_select is not None:
             self._table.selectRow(row_to_select)
+        else:
+            self._inspector_stack.setCurrentIndex(0)
         self._update_approve_buttons()
 
     def _on_row_select(self) -> None:
@@ -1373,6 +1929,7 @@ class HardSubApp(QMainWindow):
 
     def _load_segment_into_editor(self, idx: int) -> None:
         self._selected_seg_idx = idx
+        self._inspector_stack.setCurrentIndex(1)
         seg = self._segments[idx]
         seg.status = _normalize_status(seg.status)
         self._edit_start.setText(format_srt_timestamp(seg.start_ms))
@@ -1398,13 +1955,14 @@ class HardSubApp(QMainWindow):
         if seg.thumbnail_path and os.path.exists(seg.thumbnail_path):
             pix = QPixmap(seg.thumbnail_path)
             if not pix.isNull():
-                scaled = pix.scaled(
-                    380,
-                    104,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
+                self._thumb_label.setPixmap(
+                    pix.scaled(
+                        380,
+                        104,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
                 )
-                self._thumb_label.setPixmap(scaled)
                 self._update_approve_buttons()
                 return
         self._thumb_label.clear()
@@ -1440,15 +1998,14 @@ class HardSubApp(QMainWindow):
         seg.status = ReviewStatus.APPROVED
         seg.reasons = []
         self._refresh_table()
-
         if not self._row_to_seg_idx:
             self._selected_seg_idx = None
+            self._inspector_stack.setCurrentIndex(0)
             self._update_approve_buttons()
             return
         next_row = 0
         if idx in self._row_to_seg_idx:
-            pos = self._row_to_seg_idx.index(idx)
-            next_row = min(len(self._row_to_seg_idx) - 1, pos + 1)
+            next_row = min(len(self._row_to_seg_idx) - 1, self._row_to_seg_idx.index(idx) + 1)
         self._table.selectRow(next_row)
         self._load_segment_into_editor(self._row_to_seg_idx[next_row])
 
@@ -1461,12 +2018,7 @@ class HardSubApp(QMainWindow):
         for i, seg in enumerate(self._segments, start=1):
             seg.index = i
         self._selected_seg_idx = None
-        self._edit_start.clear()
-        self._edit_end.clear()
-        self._edit_text.clear()
-        self._reason_label.setText("")
-        self._thumb_label.clear()
-        self._thumb_label.setText(self._t("thumb_placeholder"))
+        self._inspector_stack.setCurrentIndex(0)
         self._refresh_table()
 
     def _approve_all_flagged(self) -> None:
@@ -1479,9 +2031,7 @@ class HardSubApp(QMainWindow):
         self._refresh_table()
         if count > 0:
             QMessageBox.information(
-                self,
-                self._t("dlg_approved_title"),
-                self._t("dlg_approved_msg", count=count),
+                self, self._t("dlg_approved_title"), self._t("dlg_approved_msg", count=count)
             )
 
     def _jump_to_selected_frame(self) -> None:
@@ -1539,9 +2089,7 @@ class HardSubApp(QMainWindow):
             self, self._t("export_txt"), default_name, "Text File (*.txt);;All files (*.*)"
         )
         if out:
-            export_txt(
-                self._segments, out, include_timestamps=self._txt_timestamps_cb.isChecked()
-            )
+            export_txt(self._segments, out, include_timestamps=self._txt_include_ts)
             QMessageBox.information(
                 self, self._t("dlg_exported_title"), self._t("dlg_exported_txt_msg", path=out)
             )
@@ -1573,7 +2121,7 @@ class HardSubApp(QMainWindow):
 
     def _load_session(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, self._t("load_session"), "", "JSON Session (*.json);;All files (*.*)"
+            self, self._t("open_session"), "", "JSON Session (*.json);;All files (*.*)"
         )
         if not path:
             return
@@ -1585,8 +2133,7 @@ class HardSubApp(QMainWindow):
         if video_path and os.path.exists(video_path):
             self._load_video_path(video_path)
         self._roi_canvas.set_roi(config.roi)
-        # Drop legacy ignored entries and collapse legacy VERIFIED -> APPROVED
-        cleaned: list[SubtitleSegment] = []
+        cleaned = []
         for s in segments:
             if s.status == ReviewStatus.IGNORED:
                 continue
@@ -1605,8 +2152,10 @@ class HardSubApp(QMainWindow):
 
 def main() -> None:
     app = QApplication(sys.argv)
-    base_font = QFont(_FONT_FAMILY, _scaled_size(12), QFont.Weight.Bold)
-    app.setFont(base_font)
+    # Fusion style guarantees identical QSS rendering across Linux & Windows
+    # (prevents Breeze/KDE from stripping background fills on borderless buttons)
+    app.setStyle("Fusion")
+    app.setFont(QFont(_FONT_FAMILY, _scaled_size(12), QFont.Weight.Bold))
     win = HardSubApp()
     win.show()
     sys.exit(app.exec())

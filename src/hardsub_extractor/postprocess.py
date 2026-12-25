@@ -11,7 +11,31 @@ from .models import ExtractionConfig, RawDetection, ReviewStatus, SubtitleSegmen
 
 # Characters considered pure punctuation / noise when standing alone
 _PURE_NOISE_RE = re.compile(r"^[\s\W_]+$", re.UNICODE)
-_HAS_CJK_OR_ALNUM_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbfA-Za-z0-9]", re.UNICODE)
+_HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]", re.UNICODE)
+_HAS_ALNUM_RE = re.compile(r"[A-Za-z0-9]", re.UNICODE)
+
+
+def is_hallucinated_non_cjk(text: str) -> bool:
+    """Reject isolated non-Chinese artifacts (e.g. a person's feet read as 'M', 'I', 'l').
+
+    Since target videos are Chinese (Simplified/Traditional) with occasional numbers
+    and punctuation, short 1-3 char pure-Latin/symbol detections with zero CJK characters
+    are almost always visual hallucinations from background shapes.
+    """
+    cleaned = re.sub(r"\s+", "", text).strip()
+    if not cleaned:
+        return True
+    if _PURE_NOISE_RE.match(cleaned):
+        return True
+    if _HAS_CJK_RE.search(cleaned):
+        return False
+    # Zero Chinese characters: reject short Latin/symbol hallucinations like "M", "Il", "H."
+    if len(cleaned) <= 3:
+        return True
+    # Pure digits/symbols shorter than 2 chars are also ignored
+    if not _HAS_ALNUM_RE.search(cleaned):
+        return True
+    return False
 
 
 def normalize_text(text: str) -> str:
@@ -33,7 +57,7 @@ def is_noisy_text(text: str) -> bool:
         return True
     if _PURE_NOISE_RE.match(cleaned):
         return True
-    if not _HAS_CJK_OR_ALNUM_RE.search(cleaned):
+    if not (_HAS_CJK_RE.search(cleaned) or _HAS_ALNUM_RE.search(cleaned)):
         return True
     return False
 

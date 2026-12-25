@@ -91,6 +91,7 @@ class ExtractionConfig:
     roi: ROIRect = field(default_factory=ROIRect)
     save_thumbnails: bool = True  # Save small JPEG crops only for flagged rows
     refine_timestamps: bool = True  # Binary-search exact ±1-frame boundaries (0 extra OCR)
+    enhance_decoding: bool = False  # GPU hwaccel video decode + GPU OCR provider when available
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -173,6 +174,8 @@ class ExtractionStats:
     segments_found: int = 0
     flagged_count: int = 0
     elapsed_sec: float = 0.0
+    accel_label: str = "CPU"
+    queue_depth: int = 0
 
     @property
     def skip_rate_pct(self) -> float:

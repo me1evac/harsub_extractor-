@@ -23,6 +23,8 @@ def test_roi_crop_and_change_detection():
     assert is_likely_blank(sig1)
 
     frame2 = frame1.copy()
+    # Draw outlined subtitle-like white bars (matches white-with-dark-outline detector)
+    frame2[286:324, 116:524] = 0
     frame2[290:320, 120:520] = 255
     crop2 = crop_roi(frame2, roi)
     sig2 = compute_diff_signature(crop2)

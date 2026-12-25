@@ -150,15 +150,15 @@ class ROICanvas(QWidget):
             QRectF(box.right(), box.top(), max(0.0, ir.right() - box.right()), box.height()), shade
         )
 
-        # Apple HIG green rectangular border & corner handles
-        border_col = QColor("#30d158") if self._dark_mode else QColor("#1e8e3e")
+        # Crisp monochrome white ROI border matching the studio mockup
+        border_col = QColor("#f5f5f5") if self._dark_mode else QColor("#111111")
         painter.setPen(QPen(border_col, 2))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRoundedRect(box, 4.0, 4.0)
 
         hs = _HANDLE_SIZE
         painter.setBrush(QColor("#ffffff"))
-        painter.setPen(QPen(border_col, 2))
+        painter.setPen(QPen(QColor("#111111"), 1.5))
         for c in (box.topLeft(), box.topRight(), box.bottomLeft(), box.bottomRight()):
             painter.drawRoundedRect(QRectF(c.x() - hs / 2, c.y() - hs / 2, hs, hs), 2.5, 2.5)
 
@@ -173,9 +173,9 @@ class ROICanvas(QWidget):
         by = box.top() - th - 6.0 if box.top() - th - 10.0 > ir.top() else box.top() + 8.0
         badge_rect = QRectF(box.left() + 4.0, by, tw, th)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(0, 0, 0, 175))
+        painter.setBrush(QColor(0, 0, 0, 185))
         painter.drawRoundedRect(badge_rect, 5.0, 5.0)
-        painter.setPen(QColor("#30d158") if self._dark_mode else QColor("#86efac"))
+        painter.setPen(QColor("#f5f5f5"))
         painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, label)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
