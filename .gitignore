@@ -10,6 +10,10 @@ wheels/
 .venv
 
 # Local runtime caches & temp exports
+.uv/
+bin/ffmpeg.exe
+models/*.onnx
+models/ppocrv5_dict.txt
 .hardsub_cache/
 .pytest_cache/
 *.srt

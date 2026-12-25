@@ -92,6 +92,8 @@ class ExtractionConfig:
     save_thumbnails: bool = True  # Save small JPEG crops only for flagged rows
     refine_timestamps: bool = True  # Binary-search exact ±1-frame boundaries (0 extra OCR)
     enhance_decoding: bool = False  # GPU hwaccel video decode + GPU OCR provider when available
+    optimize_mode: bool = False  # Hybrid smart chunking + faster decode/refine tuning
+    optimize_profile: str = "balanced"  # "eco" | "balanced" | "turbo"
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -176,6 +178,13 @@ class ExtractionStats:
     elapsed_sec: float = 0.0
     accel_label: str = "CPU"
     queue_depth: int = 0
+    decode_sec: float = 0.0
+    ocr_sec: float = 0.0
+    refine_sec: float = 0.0
+    pass2_calls: int = 0
+    pass2_sec: float = 0.0
+    workers_used: int = 1
+    chunk_count: int = 1
 
     @property
     def skip_rate_pct(self) -> float:

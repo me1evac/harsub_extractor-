@@ -16,7 +16,7 @@ import sys
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -55,7 +55,11 @@ from ..models import (
     ScriptMode,
     SubtitleSegment,
 )
-from ..ocr_engine import diagnose_enhance_decoding
+from ..ocr_engine import (
+    EnhanceDiagnostics,
+    RapidOCREngine,
+    diagnose_enhance_decoding_full,
+)
 from ..pipeline import VideoInfo, extract_subtitles, inspect_video, read_frame_at
 from .roi_canvas import ROICanvas
 
@@ -344,6 +348,9 @@ QToolButton::menu-indicator {{
     image: none;
     width: 0px;
 }}
+QToolButton#IconBtn {{
+    padding: 0px;
+}}
 QMenu {{
     background-color: {p['card']};
     color: {p['text']};
@@ -522,6 +529,31 @@ def _make_vector_icon(kind: str, color_hex: str, size: int = 18) -> QIcon:
         p.drawLine(QPointF(mid - 3.5, size - 9.5), QPointF(mid, size - 6.0))
         p.drawLine(QPointF(mid + 3.5, size - 9.5), QPointF(mid, size - 6.0))
         p.drawLine(QPointF(3.5, size - 3.5), QPointF(size - 3.5, size - 3.5))
+    elif kind == "folder":
+        p.drawPolygon(
+            [
+                QPointF(2.5, 4.5),
+                QPointF(6.2, 4.5),
+                QPointF(7.6, 6.2),
+                QPointF(size - 2.5, 6.2),
+                QPointF(size - 2.5, size - 3.5),
+                QPointF(2.5, size - 3.5),
+            ]
+        )
+    elif kind == "settings":
+        import math as _math
+
+        cx, cy = size / 2.0, size / 2.0
+        r_outer = size * 0.44
+        r_inner = size * 0.31
+        for i in range(8):
+            ang = i * (_math.pi / 4.0)
+            p.drawLine(
+                QPointF(cx + r_inner * _math.cos(ang), cy + r_inner * _math.sin(ang)),
+                QPointF(cx + r_outer * _math.cos(ang), cy + r_outer * _math.sin(ang)),
+            )
+        p.drawEllipse(QPointF(cx, cy), r_inner, r_inner)
+        p.drawEllipse(QPointF(cx, cy), size * 0.12, size * 0.12)
     elif kind == "reset":
         p.drawLine(QPointF(3.0, 6.0), QPointF(3.0, 3.0))
         p.drawLine(QPointF(3.0, 3.0), QPointF(6.0, 3.0))
@@ -577,11 +609,11 @@ class _SpinnerWidget(QWidget):
 
 
 class _EnhanceCheckWorker(QThread):
-    result = Signal(bool, str)
+    result = Signal(object)
 
     def run(self) -> None:
-        ok, msg = diagnose_enhance_decoding()
-        self.result.emit(ok, msg)
+        diag = diagnose_enhance_decoding_full()
+        self.result.emit(diag)
 
 
 class _CornerToast(QFrame):
@@ -639,19 +671,35 @@ class _ExtractWorker(QThread):
         config: ExtractionConfig,
         stop_event: threading.Event,
         pause_event: threading.Event,
+        *,
+        ocr_engine: RapidOCREngine | None = None,
+        use_gpu_det: bool = True,
+        use_gpu_rec: bool = True,
     ) -> None:
         super().__init__()
         self._video_path = video_path
         self._config = config
         self._stop_event = stop_event
         self._pause_event = pause_event
+        self._ocr_engine = ocr_engine
+        self._use_gpu_det = use_gpu_det
+        self._use_gpu_rec = use_gpu_rec
 
     def run(self) -> None:
         try:
             checkpoint_path = Path.cwd() / ".hardsub_cache" / "autosave_session.json"
+            ocr_engine = self._ocr_engine or RapidOCREngine(
+                script_mode=self._config.script_mode,
+                custom_rec_model_path=self._config.custom_rec_model_path,
+                custom_rec_keys_path=self._config.custom_rec_keys_path,
+                enhance_decoding=self._config.enhance_decoding,
+                use_gpu_det=self._use_gpu_det,
+                use_gpu_rec=self._use_gpu_rec,
+            )
             segments, stats = extract_subtitles(
                 self._video_path,
                 self._config,
+                ocr_engine=ocr_engine,
                 progress_cb=lambda s: self.progress.emit(s),
                 stop_event=self._stop_event,
                 pause_event=self._pause_event,
@@ -673,6 +721,15 @@ class HardSubApp(QMainWindow):
         self._filter_mode = "all"
         self._txt_include_ts = False
         self._enhance_decoding = False
+        self._ocr_use_gpu_det = True
+        self._ocr_use_gpu_rec = True
+        self._enhance_check_quiet = False
+        self._enhance_last_label = ""
+        self._enhance_last_detail = ""
+        self._optimize_mode = False
+        self._optimize_profile = "balanced"
+        self._cached_ocr_engine: RapidOCREngine | None = None
+        self._cached_ocr_key: tuple | None = None
         self._is_paused = False
         self._last_done_stats: ExtractionStats | None = None
 
@@ -696,6 +753,7 @@ class HardSubApp(QMainWindow):
         self._apply_translations()
         self._switch_tab("extract")
         self._update_approve_buttons()
+        self._load_local_settings()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -756,9 +814,10 @@ class HardSubApp(QMainWindow):
         layout.addWidget(seg_track)
         layout.addStretch(1)
 
-        # Right: Session ⌄  and  Settings ⌄
+        # Right: Session (with folder icon) and Settings (icon only)
         self._btn_session = QToolButton()
         self._btn_session.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._btn_session.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._session_menu = QMenu(self)
         self._act_open_session = QAction(self._session_menu)
         self._act_open_session.triggered.connect(self._load_session)
@@ -770,7 +829,10 @@ class HardSubApp(QMainWindow):
         layout.addWidget(self._btn_session)
 
         self._btn_settings = QToolButton()
+        self._btn_settings.setObjectName("IconBtn")
         self._btn_settings.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._btn_settings.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self._btn_settings.setFixedSize(34, 34)
         self._settings_menu = QMenu(self)
         self._build_settings_popover()
         self._btn_settings.setMenu(self._settings_menu)
@@ -854,6 +916,52 @@ class HardSubApp(QMainWindow):
         self._enhance_hint_lbl.setObjectName("Muted")
         self._enhance_hint_lbl.setWordWrap(True)
         cl.addWidget(self._enhance_hint_lbl)
+
+        cl.addWidget(_divider())
+
+        # Option D: Optimize Mode (Hybrid smart chunking for long videos + Eco/Balanced/Turbo)
+        self._optimize_lbl = QLabel()
+        self._optimize_lbl.setObjectName("MutedBold")
+        cl.addWidget(self._optimize_lbl)
+
+        opt_track = QFrame()
+        opt_track.setObjectName("SegTrack")
+        ol_h = QHBoxLayout(opt_track)
+        ol_h.setContentsMargins(3, 3, 3, 3)
+        ol_h.setSpacing(3)
+
+        self._btn_opt_off = QPushButton()
+        self._btn_opt_off.clicked.connect(lambda: self._set_optimize_mode(False))
+        ol_h.addWidget(self._btn_opt_off, 1)
+
+        self._btn_opt_on = QPushButton()
+        self._btn_opt_on.clicked.connect(lambda: self._set_optimize_mode(True))
+        ol_h.addWidget(self._btn_opt_on, 1)
+        cl.addWidget(opt_track)
+
+        self._opt_profile_track = QFrame()
+        self._opt_profile_track.setObjectName("SegTrack")
+        opl_h = QHBoxLayout(self._opt_profile_track)
+        opl_h.setContentsMargins(3, 3, 3, 3)
+        opl_h.setSpacing(3)
+
+        self._btn_opt_eco = QPushButton()
+        self._btn_opt_eco.clicked.connect(lambda: self._set_optimize_profile("eco"))
+        opl_h.addWidget(self._btn_opt_eco, 1)
+
+        self._btn_opt_balanced = QPushButton()
+        self._btn_opt_balanced.clicked.connect(lambda: self._set_optimize_profile("balanced"))
+        opl_h.addWidget(self._btn_opt_balanced, 1)
+
+        self._btn_opt_turbo = QPushButton()
+        self._btn_opt_turbo.clicked.connect(lambda: self._set_optimize_profile("turbo"))
+        opl_h.addWidget(self._btn_opt_turbo, 1)
+        cl.addWidget(self._opt_profile_track)
+
+        self._optimize_hint_lbl = QLabel()
+        self._optimize_hint_lbl.setObjectName("Muted")
+        self._optimize_hint_lbl.setWordWrap(True)
+        cl.addWidget(self._optimize_hint_lbl)
 
         action = QWidgetAction(self._settings_menu)
         action.setDefaultWidget(card)
@@ -1466,17 +1574,91 @@ class HardSubApp(QMainWindow):
         self._repolish(self._filter_all_btn)
         self._repolish(self._filter_check_btn)
 
-    def _set_enhance_decoding(self, enabled: bool) -> None:
-        if not enabled:
-            self._enhance_decoding = False
-            self._enhance_spinner.stop()
-            self._enhance_status_lbl.setText("")
-            self._update_enhance_buttons()
-            return
+    def _settings_path(self) -> Path:
+        return Path.cwd() / ".hardsub_cache" / "settings.json"
 
-        # Run isolated GPU driver health check with spinning ring indicator
+    def _load_local_settings(self) -> None:
+        sp = self._settings_path()
+        if not sp.exists():
+            return
+        try:
+            data = json.loads(sp.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        saved_enh = bool(data.get("enhance_decoding", False))
+        self._ocr_use_gpu_det = bool(data.get("use_gpu_det", True))
+        self._ocr_use_gpu_rec = bool(data.get("use_gpu_rec", True))
+        self._optimize_mode = bool(data.get("optimize_mode", False))
+        prof = str(data.get("optimize_profile", "balanced")).lower()
+        self._optimize_profile = prof if prof in ("eco", "balanced", "turbo") else "balanced"
+        self._update_optimize_buttons()
+        if saved_enh:
+            self._enhance_decoding = True
+            self._update_enhance_buttons()
+            # Quietly re-verify on startup without popping up an error toast.
+            self._start_enhance_check(quiet=True)
+
+    def _save_local_settings(self) -> None:
+        sp = self._settings_path()
+        try:
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            sp.write_text(
+                json.dumps(
+                    {
+                        "enhance_decoding": self._enhance_decoding,
+                        "use_gpu_det": self._ocr_use_gpu_det,
+                        "use_gpu_rec": self._ocr_use_gpu_rec,
+                        "optimize_mode": self._optimize_mode,
+                        "optimize_profile": self._optimize_profile,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def _set_optimize_mode(self, enabled: bool) -> None:
+        self._optimize_mode = bool(enabled)
+        self._update_optimize_buttons()
+        self._save_local_settings()
+
+    def _set_optimize_profile(self, profile: str) -> None:
+        if profile in ("eco", "balanced", "turbo"):
+            self._optimize_profile = profile
+            self._update_optimize_buttons()
+            self._save_local_settings()
+
+    def _update_optimize_buttons(self) -> None:
+        if self._optimize_mode:
+            self._btn_opt_on.setObjectName("SegBtnActive")
+            self._btn_opt_off.setObjectName("SegBtn")
+        else:
+            self._btn_opt_off.setObjectName("SegBtnActive")
+            self._btn_opt_on.setObjectName("SegBtn")
+        self._repolish(self._btn_opt_off)
+        self._repolish(self._btn_opt_on)
+        self._opt_profile_track.setVisible(self._optimize_mode)
+
+        mapping = {
+            "eco": self._btn_opt_eco,
+            "balanced": self._btn_opt_balanced,
+            "turbo": self._btn_opt_turbo,
+        }
+        for key, btn in mapping.items():
+            btn.setObjectName("SegBtnActive" if key == self._optimize_profile else "SegBtn")
+            self._repolish(btn)
+        if self._optimize_mode:
+            self._optimize_hint_lbl.setText(self._t(f"opt_hint_{self._optimize_profile}"))
+        else:
+            self._optimize_hint_lbl.setText(self._t("optimize_mode_hint"))
+
+    def _start_enhance_check(self, *, quiet: bool = False) -> None:
         if self._enhance_worker is not None and self._enhance_worker.isRunning():
             return
+        self._enhance_check_quiet = quiet
         self._enhance_status_lbl.setText("")
         self._enhance_spinner.start()
         self._btn_enhance_on.setEnabled(False)
@@ -1486,18 +1668,49 @@ class HardSubApp(QMainWindow):
         self._enhance_worker.result.connect(self._on_enhance_check_done)
         self._enhance_worker.start()
 
-    def _on_enhance_check_done(self, ok: bool, message: str) -> None:
+    def _set_enhance_decoding(self, enabled: bool) -> None:
+        if not enabled:
+            self._enhance_decoding = False
+            self._enhance_last_label = ""
+            self._enhance_last_detail = ""
+            self._enhance_spinner.stop()
+            self._enhance_status_lbl.setText("")
+            self._enhance_status_lbl.setToolTip("")
+            self._enhance_hint_lbl.setText(self._t("enhance_decoding_hint"))
+            self._update_enhance_buttons()
+            self._save_local_settings()
+            return
+
+        # Run isolated GPU decode + OCR health check with spinning ring indicator
+        self._start_enhance_check(quiet=False)
+
+    def _on_enhance_check_done(self, diag: EnhanceDiagnostics) -> None:
         self._enhance_spinner.stop()
         self._btn_enhance_on.setEnabled(True)
         self._btn_enhance_off.setEnabled(True)
-        if ok:
+        self._ocr_use_gpu_det = diag.use_gpu_det
+        self._ocr_use_gpu_rec = diag.use_gpu_rec
+        self._enhance_last_detail = diag.detail
+        if diag.ok:
             self._enhance_decoding = True
+            self._enhance_last_label = diag.accel_label
             self._enhance_status_lbl.setText("✔️")
+            self._enhance_status_lbl.setToolTip(f"{diag.accel_label}\n{diag.detail}")
+            self._enhance_hint_lbl.setText(
+                self._t("enhance_decoding_active", backend=diag.accel_label)
+            )
+            self._enhance_hint_lbl.setToolTip(diag.detail)
         else:
             self._enhance_decoding = False
+            self._enhance_last_label = ""
             self._enhance_status_lbl.setText("✖️")
-            self._toast.show_error(message)
+            self._enhance_status_lbl.setToolTip(diag.detail)
+            self._enhance_hint_lbl.setText(self._t("enhance_decoding_hint"))
+            self._enhance_hint_lbl.setToolTip(diag.detail)
+            if not self._enhance_check_quiet:
+                self._toast.show_error(diag.detail)
         self._update_enhance_buttons()
+        self._save_local_settings()
 
     def _update_enhance_buttons(self) -> None:
         if self._enhance_decoding:
@@ -1560,6 +1773,12 @@ class HardSubApp(QMainWindow):
         )
         self._inspect_icon_lbl.setPixmap(_make_vector_icon("search", p["text_2"], 20).pixmap(20, 20))
         self._btn_reset.setIcon(_make_vector_icon("reset", p["text_2"], 14))
+        self._btn_session.setIcon(_make_vector_icon("folder", p["text"], 15))
+        self._btn_session.setIconSize(QSize(15, 15))
+        self._btn_session.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._btn_settings.setIcon(_make_vector_icon("settings", p["text"], 15))
+        self._btn_settings.setIconSize(QSize(15, 15))
+        self._btn_settings.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._btn_export.setIcon(_make_vector_icon("export", p["text"], 14))
         self._btn_export.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._refresh_table()
@@ -1569,10 +1788,11 @@ class HardSubApp(QMainWindow):
         self._brand_lbl.setText(self._t("brand"))
         self._nav_extract_btn.setText(f"1  {self._t('tab_extract')}")
         self._nav_review_btn.setText(f"2  {self._t('tab_review')}")
-        self._btn_session.setText(f"{self._t('session_btn')}  ⌄")
+        self._btn_session.setText(f" {self._t('session_btn')}")
         self._act_open_session.setText(self._t("open_session"))
         self._act_save_session.setText(self._t("save_session"))
-        self._btn_settings.setText(f"{self._t('settings_btn')}  ⌄")
+        self._btn_settings.setText("")
+        self._btn_settings.setToolTip(self._t("settings_btn"))
 
         # Settings popover
         self._appearance_lbl.setText(self._t("appearance_label"))
@@ -1580,9 +1800,21 @@ class HardSubApp(QMainWindow):
         self._btn_theme_light.setText(self._t("theme_light"))
         self._lang_title_lbl.setText(self._t("language_label"))
         self._enhance_lbl.setText(self._t("enhance_decoding_label"))
-        self._enhance_hint_lbl.setText(self._t("enhance_decoding_hint"))
+        if self._enhance_decoding and self._enhance_last_label:
+            self._enhance_hint_lbl.setText(
+                self._t("enhance_decoding_active", backend=self._enhance_last_label)
+            )
+        else:
+            self._enhance_hint_lbl.setText(self._t("enhance_decoding_hint"))
         self._btn_enhance_off.setText(self._t("enhance_off"))
         self._btn_enhance_on.setText(self._t("enhance_on"))
+        self._optimize_lbl.setText(self._t("optimize_mode_label"))
+        self._btn_opt_off.setText(self._t("enhance_off"))
+        self._btn_opt_on.setText(self._t("enhance_on"))
+        self._btn_opt_eco.setText(self._t("opt_eco"))
+        self._btn_opt_balanced.setText(self._t("opt_balanced"))
+        self._btn_opt_turbo.setText(self._t("opt_turbo"))
+        self._update_optimize_buttons()
 
         # Extract screen
         self._extract_title_lbl.setText(self._t("extract_title"))
@@ -1613,7 +1845,7 @@ class HardSubApp(QMainWindow):
         # Review screen
         self._review_title_lbl.setText(self._t("review_title"))
         self._review_sub_lbl.setText(self._t("review_subtitle"))
-        self._btn_export.setText(f" {self._t('export_btn')}  ⌄")
+        self._btn_export.setText(f" {self._t('export_btn')}")
         self._act_export_srt.setText(self._t("export_srt"))
         self._act_export_txt.setText(self._t("export_txt"))
         self._act_txt_ts.setText(self._t("txt_timestamps"))
@@ -1749,6 +1981,8 @@ class HardSubApp(QMainWindow):
             save_thumbnails=True,
             refine_timestamps=True,
             enhance_decoding=self._enhance_decoding,
+            optimize_mode=self._optimize_mode,
+            optimize_profile=self._optimize_profile,
         )
 
     def _start_extraction(self) -> None:
@@ -1773,8 +2007,33 @@ class HardSubApp(QMainWindow):
         self._btn_stop.setEnabled(True)
         self._footer_left.setText(f"•  {self._t('loading_ocr')}")
 
+        ocr_key = (
+            config.script_mode,
+            config.custom_rec_model_path,
+            config.custom_rec_keys_path,
+            config.enhance_decoding,
+            self._ocr_use_gpu_det,
+            self._ocr_use_gpu_rec,
+        )
+        if self._cached_ocr_engine is None or self._cached_ocr_key != ocr_key:
+            self._cached_ocr_engine = RapidOCREngine(
+                script_mode=config.script_mode,
+                custom_rec_model_path=config.custom_rec_model_path,
+                custom_rec_keys_path=config.custom_rec_keys_path,
+                enhance_decoding=config.enhance_decoding,
+                use_gpu_det=self._ocr_use_gpu_det,
+                use_gpu_rec=self._ocr_use_gpu_rec,
+            )
+            self._cached_ocr_key = ocr_key
+
         self._worker = _ExtractWorker(
-            self._video_path, config, self._stop_event, self._pause_event
+            self._video_path,
+            config,
+            self._stop_event,
+            self._pause_event,
+            ocr_engine=self._cached_ocr_engine,
+            use_gpu_det=self._ocr_use_gpu_det,
+            use_gpu_rec=self._ocr_use_gpu_rec,
         )
         self._worker.progress.connect(self._on_progress)
         self._worker.finished_ok.connect(self._on_done)

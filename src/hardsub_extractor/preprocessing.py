@@ -103,6 +103,20 @@ def measure_mask_change(prev_mask: np.ndarray | None, curr_mask: np.ndarray) -> 
     return (1.0 - iou) * 100.0
 
 
+def measure_mask_change_stable(prev_mask: np.ndarray | None, curr_mask: np.ndarray) -> float:
+    """Jitter-tolerant mask change (0..100) using 1px dilation to absorb codec noise."""
+    if prev_mask is None or prev_mask.shape != curr_mask.shape:
+        return 100.0
+    k3 = np.ones((3, 3), dtype=np.uint8)
+    p_dil = cv2.dilate(prev_mask, k3, iterations=1) > 0
+    c_dil = cv2.dilate(curr_mask, k3, iterations=1) > 0
+    union = int(np.count_nonzero(p_dil | c_dil))
+    if union == 0:
+        return 0.0
+    inter = int(np.count_nonzero(p_dil & c_dil))
+    return (1.0 - (inter / float(union))) * 100.0
+
+
 def compute_sharpness(roi_bgr: np.ndarray) -> float:
     """Variance of Laplacian sharpness metric to pick the cleanest frame of an event."""
     gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)

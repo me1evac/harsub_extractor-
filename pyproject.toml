@@ -5,13 +5,20 @@ description = "Add your description here"
 requires-python = ">=3.12"
 dependencies = [
     "numpy>=2.5.5",
-    "onnxruntime-openvino>=1.24.1",
+    "onnxruntime-directml>=1.24.4; sys_platform == 'win32'",
     "opencc-python-reimplemented>=0.1.7",
     "opencv-python-headless>=5.1.0.95",
     "pillow>=13.0.0",
     "pyside6-essentials>=6.12.1",
     "rapidfuzz>=4.0.1",
     "rapidocr-onnxruntime>=1.4.4",
+]
+
+[tool.uv]
+override-dependencies = [
+    # rapidocr-onnxruntime declares CPU `onnxruntime`, which shares the same
+    # `onnxruntime/` namespace as `onnxruntime-directml` and can overwrite it.
+    "onnxruntime>=1.18.0; sys_platform != 'win32'",
 ]
 
 [project.scripts]
