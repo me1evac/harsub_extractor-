@@ -1,12 +1,34 @@
-"""SRT, TXT, and JSON session exporters."""
+"""SRT, TXT, and JSON session exporters with atomic writes."""
 
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Iterable
 
 from .models import ExtractionConfig, ReviewStatus, SubtitleSegment
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Write UTF-8 text atomically via a temp file in the destination directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass
+        raise
 
 
 def format_srt_timestamp(ms: int) -> str:
@@ -32,16 +54,15 @@ def _visible_segments(segments: Iterable[SubtitleSegment]) -> list[SubtitleSegme
 
 
 def export_srt(segments: Iterable[SubtitleSegment], output_path: str | Path) -> Path:
-    """Export non-ignored segments to UTF-8 SRT file."""
+    """Export non-ignored segments to UTF-8 SRT file without mutating user-edited text."""
     path = Path(output_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     items = _visible_segments(segments)
     blocks: list[str] = []
     for idx, seg in enumerate(items, start=1):
         start_str = format_srt_timestamp(seg.start_ms)
         end_str = format_srt_timestamp(max(seg.start_ms + 50, seg.end_ms))
         blocks.append(f"{idx}\n{start_str} --> {end_str}\n{seg.text.strip()}\n")
-    path.write_text("\n".join(blocks), encoding="utf-8")
+    _atomic_write_text(path, "\n".join(blocks))
     return path
 
 
@@ -51,9 +72,8 @@ def export_txt(
     *,
     include_timestamps: bool = False,
 ) -> Path:
-    """Export non-ignored segments to UTF-8 TXT file (with optional [HH:MM:SS] toggle)."""
+    """Export non-ignored segments to UTF-8 TXT file without mutating user-edited text."""
     path = Path(output_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     items = _visible_segments(segments)
     lines: list[str] = []
     for seg in items:
@@ -65,7 +85,7 @@ def export_txt(
     content = "\n".join(lines)
     if content:
         content += "\n"
-    path.write_text(content, encoding="utf-8")
+    _atomic_write_text(path, content)
     return path
 
 
@@ -76,24 +96,29 @@ def save_session(
     config: ExtractionConfig,
     segments: list[SubtitleSegment],
 ) -> Path:
-    """Save extraction session JSON so long runs can be reviewed later."""
+    """Save extraction session JSON atomically so long runs can be reviewed later."""
     path = Path(output_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "version": 1,
         "video_path": video_path,
         "config": config.to_dict(),
         "segments": [s.to_dict() for s in segments],
     }
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
     return path
 
 
 def load_session(session_path: str | Path) -> tuple[str, ExtractionConfig, list[SubtitleSegment]]:
-    """Load a previously saved extraction session JSON."""
+    """Load and validate a previously saved extraction session JSON."""
     path = Path(session_path)
     payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid session file: expected a JSON object.")
+    raw_cfg = payload.get("config", {})
+    raw_segs = payload.get("segments", [])
+    if not isinstance(raw_cfg, dict) or not isinstance(raw_segs, list):
+        raise ValueError("Invalid session file: malformed 'config' or 'segments'.")
     video_path = str(payload.get("video_path", ""))
-    config = ExtractionConfig.from_dict(payload.get("config", {}))
-    segments = [SubtitleSegment.from_dict(item) for item in payload.get("segments", [])]
+    config = ExtractionConfig.from_dict(raw_cfg)
+    segments = [SubtitleSegment.from_dict(item) for item in raw_segs if isinstance(item, dict)]
     return video_path, config, segments

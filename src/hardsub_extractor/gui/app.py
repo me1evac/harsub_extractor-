@@ -8,6 +8,7 @@ Screens:
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import os
@@ -700,7 +701,7 @@ class _ExtractWorker(QThread):
                 self._video_path,
                 self._config,
                 ocr_engine=ocr_engine,
-                progress_cb=lambda s: self.progress.emit(s),
+                progress_cb=lambda s: self.progress.emit(dataclasses.replace(s)),
                 stop_event=self._stop_event,
                 pause_event=self._pause_event,
                 checkpoint_path=checkpoint_path,
@@ -728,6 +729,8 @@ class HardSubApp(QMainWindow):
         self._enhance_last_detail = ""
         self._optimize_mode = False
         self._optimize_profile = "balanced"
+        self._accuracy_mode = "balanced"
+        self._script_mode = ScriptMode.AUTO
         self._cached_ocr_engine: RapidOCREngine | None = None
         self._cached_ocr_key: tuple | None = None
         self._is_paused = False
@@ -841,127 +844,169 @@ class HardSubApp(QMainWindow):
         return bar
 
     def _build_settings_popover(self) -> None:
-        """Exact Screen 3 popover: Appearance [Dark Default | Light] + Interface language."""
+        """Minimal 380px grouped Settings popover: General + Extraction (tooltips for details)."""
         self._settings_menu.clear()
         card = QWidget()
-        card.setFixedWidth(256)
+        card.setFixedWidth(380)
         card.setStyleSheet("background: transparent;")
         cl = QVBoxLayout(card)
-        cl.setContentsMargins(10, 8, 10, 10)
+        cl.setContentsMargins(16, 14, 16, 14)
         cl.setSpacing(10)
 
-        self._appearance_lbl = QLabel()
-        self._appearance_lbl.setObjectName("MutedBold")
-        cl.addWidget(self._appearance_lbl)
+        def _section_header(attr_name: str) -> QLabel:
+            lbl = QLabel()
+            lbl.setObjectName("MutedBold")
+            lbl.setStyleSheet("font-size: 11px; letter-spacing: 0.8px;")
+            setattr(self, attr_name, lbl)
+            return lbl
 
+        # ── GENERAL ──
+        cl.addWidget(_section_header("_sec_general_lbl"))
+
+        app_row = QHBoxLayout()
+        app_row.setSpacing(12)
+        self._appearance_lbl = QLabel()
+        app_row.addWidget(self._appearance_lbl)
+        app_row.addStretch(1)
         app_track = QFrame()
         app_track.setObjectName("SegTrack")
+        app_track.setFixedWidth(156)
         al = QHBoxLayout(app_track)
         al.setContentsMargins(3, 3, 3, 3)
         al.setSpacing(3)
-
         self._btn_theme_dark = QPushButton()
         self._btn_theme_dark.clicked.connect(lambda: self._set_theme("dark"))
         al.addWidget(self._btn_theme_dark, 1)
-
         self._btn_theme_light = QPushButton()
         self._btn_theme_light.clicked.connect(lambda: self._set_theme("light"))
         al.addWidget(self._btn_theme_light, 1)
-        cl.addWidget(app_track)
+        app_row.addWidget(app_track)
+        cl.addLayout(app_row)
 
+        lang_row = QHBoxLayout()
+        lang_row.setSpacing(12)
         self._lang_title_lbl = QLabel()
-        self._lang_title_lbl.setObjectName("MutedBold")
-        cl.addWidget(self._lang_title_lbl)
-
+        lang_row.addWidget(self._lang_title_lbl)
+        lang_row.addStretch(1)
         self._lang_combo = QComboBox()
+        self._lang_combo.setFixedWidth(156)
         self._populate_lang_combo()
         self._lang_combo.currentIndexChanged.connect(self._on_lang_combo_changed)
-        cl.addWidget(self._lang_combo)
+        lang_row.addWidget(self._lang_combo)
         self._style_lang_popup()
+        cl.addLayout(lang_row)
 
         cl.addWidget(_divider())
 
-        # Option C: Enhance Decoding (GPU hwaccel decode + GPU OCR provider with live check)
-        enh_hdr = QHBoxLayout()
-        enh_hdr.setSpacing(6)
-        self._enhance_lbl = QLabel()
-        self._enhance_lbl.setObjectName("MutedBold")
-        enh_hdr.addWidget(self._enhance_lbl)
-        enh_hdr.addStretch(1)
-        self._enhance_spinner = _SpinnerWidget(16)
-        self._enhance_spinner.setVisible(False)
-        enh_hdr.addWidget(self._enhance_spinner)
-        self._enhance_status_lbl = QLabel("")
-        self._enhance_status_lbl.setFixedWidth(22)
-        self._enhance_status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        enh_hdr.addWidget(self._enhance_status_lbl)
-        cl.addLayout(enh_hdr)
+        # ── EXTRACTION ──
+        cl.addWidget(_section_header("_sec_extraction_lbl"))
 
+        # Chinese Script (full-width 3-way pill)
+        self._script_lbl = QLabel()
+        cl.addWidget(self._script_lbl)
+        script_track = QFrame()
+        script_track.setObjectName("SegTrack")
+        sl_h = QHBoxLayout(script_track)
+        sl_h.setContentsMargins(3, 3, 3, 3)
+        sl_h.setSpacing(3)
+        self._btn_script_auto = QPushButton()
+        self._btn_script_auto.clicked.connect(lambda: self._set_script_mode(ScriptMode.AUTO))
+        sl_h.addWidget(self._btn_script_auto, 1)
+        self._btn_script_simp = QPushButton()
+        self._btn_script_simp.clicked.connect(lambda: self._set_script_mode(ScriptMode.SIMPLIFIED))
+        sl_h.addWidget(self._btn_script_simp, 1)
+        self._btn_script_trad = QPushButton()
+        self._btn_script_trad.clicked.connect(lambda: self._set_script_mode(ScriptMode.TRADITIONAL))
+        sl_h.addWidget(self._btn_script_trad, 1)
+        self._script_track = script_track
+        cl.addWidget(script_track)
+
+        # Accuracy Mode (full-width 3-way pill)
+        self._accuracy_lbl = QLabel()
+        cl.addWidget(self._accuracy_lbl)
+        acc_track = QFrame()
+        acc_track.setObjectName("SegTrack")
+        al_h = QHBoxLayout(acc_track)
+        al_h.setContentsMargins(3, 3, 3, 3)
+        al_h.setSpacing(3)
+        self._btn_acc_fast = QPushButton()
+        self._btn_acc_fast.clicked.connect(lambda: self._set_accuracy_mode("fast"))
+        al_h.addWidget(self._btn_acc_fast, 1)
+        self._btn_acc_balanced = QPushButton()
+        self._btn_acc_balanced.clicked.connect(lambda: self._set_accuracy_mode("balanced"))
+        al_h.addWidget(self._btn_acc_balanced, 1)
+        self._btn_acc_accurate = QPushButton()
+        self._btn_acc_accurate.clicked.connect(lambda: self._set_accuracy_mode("accurate"))
+        al_h.addWidget(self._btn_acc_accurate, 1)
+        self._acc_track = acc_track
+        cl.addWidget(acc_track)
+
+        # Enhance Decoding (inline label + status icon ↔ Off/On toggle)
+        enh_row = QHBoxLayout()
+        enh_row.setSpacing(8)
+        self._enhance_lbl = QLabel()
+        enh_row.addWidget(self._enhance_lbl)
+        self._enhance_spinner = _SpinnerWidget(14)
+        self._enhance_spinner.setVisible(False)
+        enh_row.addWidget(self._enhance_spinner)
+        self._enhance_status_lbl = QLabel("")
+        self._enhance_status_lbl.setFixedWidth(20)
+        self._enhance_status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        enh_row.addWidget(self._enhance_status_lbl)
+        enh_row.addStretch(1)
         enh_track = QFrame()
         enh_track.setObjectName("SegTrack")
+        enh_track.setFixedWidth(124)
         el_h = QHBoxLayout(enh_track)
         el_h.setContentsMargins(3, 3, 3, 3)
         el_h.setSpacing(3)
-
         self._btn_enhance_off = QPushButton()
         self._btn_enhance_off.clicked.connect(lambda: self._set_enhance_decoding(False))
         el_h.addWidget(self._btn_enhance_off, 1)
-
         self._btn_enhance_on = QPushButton()
         self._btn_enhance_on.clicked.connect(lambda: self._set_enhance_decoding(True))
         el_h.addWidget(self._btn_enhance_on, 1)
-        cl.addWidget(enh_track)
+        self._enhance_track = enh_track
+        enh_row.addWidget(enh_track)
+        cl.addLayout(enh_row)
 
-        self._enhance_hint_lbl = QLabel()
-        self._enhance_hint_lbl.setObjectName("Muted")
-        self._enhance_hint_lbl.setWordWrap(True)
-        cl.addWidget(self._enhance_hint_lbl)
-
-        cl.addWidget(_divider())
-
-        # Option D: Optimize Mode (Hybrid smart chunking for long videos + Eco/Balanced/Turbo)
+        # Optimize Mode (inline label ↔ Off/On toggle, plus optional Eco/Balanced/Turbo)
+        opt_row = QHBoxLayout()
+        opt_row.setSpacing(8)
         self._optimize_lbl = QLabel()
-        self._optimize_lbl.setObjectName("MutedBold")
-        cl.addWidget(self._optimize_lbl)
-
+        opt_row.addWidget(self._optimize_lbl)
+        opt_row.addStretch(1)
         opt_track = QFrame()
         opt_track.setObjectName("SegTrack")
+        opt_track.setFixedWidth(124)
         ol_h = QHBoxLayout(opt_track)
         ol_h.setContentsMargins(3, 3, 3, 3)
         ol_h.setSpacing(3)
-
         self._btn_opt_off = QPushButton()
         self._btn_opt_off.clicked.connect(lambda: self._set_optimize_mode(False))
         ol_h.addWidget(self._btn_opt_off, 1)
-
         self._btn_opt_on = QPushButton()
         self._btn_opt_on.clicked.connect(lambda: self._set_optimize_mode(True))
         ol_h.addWidget(self._btn_opt_on, 1)
-        cl.addWidget(opt_track)
+        self._opt_track = opt_track
+        opt_row.addWidget(opt_track)
+        cl.addLayout(opt_row)
 
         self._opt_profile_track = QFrame()
         self._opt_profile_track.setObjectName("SegTrack")
         opl_h = QHBoxLayout(self._opt_profile_track)
         opl_h.setContentsMargins(3, 3, 3, 3)
         opl_h.setSpacing(3)
-
         self._btn_opt_eco = QPushButton()
         self._btn_opt_eco.clicked.connect(lambda: self._set_optimize_profile("eco"))
         opl_h.addWidget(self._btn_opt_eco, 1)
-
         self._btn_opt_balanced = QPushButton()
         self._btn_opt_balanced.clicked.connect(lambda: self._set_optimize_profile("balanced"))
         opl_h.addWidget(self._btn_opt_balanced, 1)
-
         self._btn_opt_turbo = QPushButton()
         self._btn_opt_turbo.clicked.connect(lambda: self._set_optimize_profile("turbo"))
         opl_h.addWidget(self._btn_opt_turbo, 1)
         cl.addWidget(self._opt_profile_track)
-
-        self._optimize_hint_lbl = QLabel()
-        self._optimize_hint_lbl.setObjectName("Muted")
-        self._optimize_hint_lbl.setWordWrap(True)
-        cl.addWidget(self._optimize_hint_lbl)
 
         action = QWidgetAction(self._settings_menu)
         action.setDefaultWidget(card)
@@ -1593,7 +1638,15 @@ class HardSubApp(QMainWindow):
         self._optimize_mode = bool(data.get("optimize_mode", False))
         prof = str(data.get("optimize_profile", "balanced")).lower()
         self._optimize_profile = prof if prof in ("eco", "balanced", "turbo") else "balanced"
+        acc = str(data.get("accuracy_mode", "balanced")).lower()
+        self._accuracy_mode = acc if acc in ("fast", "balanced", "accurate") else "balanced"
+        try:
+            self._script_mode = ScriptMode(str(data.get("script_mode", ScriptMode.AUTO.value)))
+        except ValueError:
+            self._script_mode = ScriptMode.AUTO
         self._update_optimize_buttons()
+        self._update_accuracy_buttons()
+        self._update_script_buttons()
         if saved_enh:
             self._enhance_decoding = True
             self._update_enhance_buttons()
@@ -1612,6 +1665,8 @@ class HardSubApp(QMainWindow):
                         "use_gpu_rec": self._ocr_use_gpu_rec,
                         "optimize_mode": self._optimize_mode,
                         "optimize_profile": self._optimize_profile,
+                        "accuracy_mode": self._accuracy_mode,
+                        "script_mode": self._script_mode.value,
                     },
                     indent=2,
                 ),
@@ -1619,6 +1674,45 @@ class HardSubApp(QMainWindow):
             )
         except Exception:
             pass
+
+    def _set_accuracy_mode(self, mode: str) -> None:
+        if mode in ("fast", "balanced", "accurate"):
+            self._accuracy_mode = mode
+            self._update_accuracy_buttons()
+            self._save_local_settings()
+
+    def _update_accuracy_buttons(self) -> None:
+        mapping = {
+            "fast": self._btn_acc_fast,
+            "balanced": self._btn_acc_balanced,
+            "accurate": self._btn_acc_accurate,
+        }
+        for key, btn in mapping.items():
+            btn.setObjectName("SegBtnActive" if key == self._accuracy_mode else "SegBtn")
+            btn.setToolTip(self._t(f"acc_hint_{key}"))
+            self._repolish(btn)
+        tip = self._t(f"acc_hint_{self._accuracy_mode}")
+        self._accuracy_lbl.setToolTip(tip)
+        self._acc_track.setToolTip(tip)
+
+    def _set_script_mode(self, mode: ScriptMode) -> None:
+        self._script_mode = mode
+        self._update_script_buttons()
+        self._save_local_settings()
+
+    def _update_script_buttons(self) -> None:
+        mapping = {
+            ScriptMode.AUTO: self._btn_script_auto,
+            ScriptMode.SIMPLIFIED: self._btn_script_simp,
+            ScriptMode.TRADITIONAL: self._btn_script_trad,
+        }
+        tip = self._t("script_mode_hint")
+        for key, btn in mapping.items():
+            btn.setObjectName("SegBtnActive" if key == self._script_mode else "SegBtn")
+            btn.setToolTip(tip)
+            self._repolish(btn)
+        self._script_lbl.setToolTip(tip)
+        self._script_track.setToolTip(tip)
 
     def _set_optimize_mode(self, enabled: bool) -> None:
         self._optimize_mode = bool(enabled)
@@ -1649,11 +1743,16 @@ class HardSubApp(QMainWindow):
         }
         for key, btn in mapping.items():
             btn.setObjectName("SegBtnActive" if key == self._optimize_profile else "SegBtn")
+            btn.setToolTip(self._t(f"opt_hint_{key}"))
             self._repolish(btn)
-        if self._optimize_mode:
-            self._optimize_hint_lbl.setText(self._t(f"opt_hint_{self._optimize_profile}"))
-        else:
-            self._optimize_hint_lbl.setText(self._t("optimize_mode_hint"))
+        tip = (
+            self._t(f"opt_hint_{self._optimize_profile}")
+            if self._optimize_mode
+            else self._t("optimize_mode_hint")
+        )
+        self._optimize_lbl.setToolTip(tip)
+        self._opt_track.setToolTip(tip)
+        self._opt_profile_track.setToolTip(tip)
 
     def _start_enhance_check(self, *, quiet: bool = False) -> None:
         if self._enhance_worker is not None and self._enhance_worker.isRunning():
@@ -1676,7 +1775,9 @@ class HardSubApp(QMainWindow):
             self._enhance_spinner.stop()
             self._enhance_status_lbl.setText("")
             self._enhance_status_lbl.setToolTip("")
-            self._enhance_hint_lbl.setText(self._t("enhance_decoding_hint"))
+            tip = self._t("enhance_decoding_hint")
+            self._enhance_lbl.setToolTip(tip)
+            self._enhance_track.setToolTip(tip)
             self._update_enhance_buttons()
             self._save_local_settings()
             return
@@ -1694,19 +1795,18 @@ class HardSubApp(QMainWindow):
         if diag.ok:
             self._enhance_decoding = True
             self._enhance_last_label = diag.accel_label
+            tip = f"{self._t('enhance_decoding_active', backend=diag.accel_label)}\n{diag.detail}"
             self._enhance_status_lbl.setText("✔️")
-            self._enhance_status_lbl.setToolTip(f"{diag.accel_label}\n{diag.detail}")
-            self._enhance_hint_lbl.setText(
-                self._t("enhance_decoding_active", backend=diag.accel_label)
-            )
-            self._enhance_hint_lbl.setToolTip(diag.detail)
+            self._enhance_status_lbl.setToolTip(tip)
+            self._enhance_lbl.setToolTip(tip)
+            self._enhance_track.setToolTip(tip)
         else:
             self._enhance_decoding = False
             self._enhance_last_label = ""
             self._enhance_status_lbl.setText("✖️")
             self._enhance_status_lbl.setToolTip(diag.detail)
-            self._enhance_hint_lbl.setText(self._t("enhance_decoding_hint"))
-            self._enhance_hint_lbl.setToolTip(diag.detail)
+            self._enhance_lbl.setToolTip(diag.detail)
+            self._enhance_track.setToolTip(diag.detail)
             if not self._enhance_check_quiet:
                 self._toast.show_error(diag.detail)
         self._update_enhance_buttons()
@@ -1794,18 +1894,22 @@ class HardSubApp(QMainWindow):
         self._btn_settings.setText("")
         self._btn_settings.setToolTip(self._t("settings_btn"))
 
-        # Settings popover
+        # Settings popover (minimal labels; details live in hover tooltips)
+        self._sec_general_lbl.setText(self._t("settings_sec_general"))
+        self._sec_extraction_lbl.setText(self._t("settings_sec_extraction"))
         self._appearance_lbl.setText(self._t("appearance_label"))
-        self._btn_theme_dark.setText(f"{self._t('theme_dark')}  {self._t('theme_dark_default')}")
+        self._btn_theme_dark.setText(self._t("theme_dark"))
         self._btn_theme_light.setText(self._t("theme_light"))
         self._lang_title_lbl.setText(self._t("language_label"))
         self._enhance_lbl.setText(self._t("enhance_decoding_label"))
         if self._enhance_decoding and self._enhance_last_label:
-            self._enhance_hint_lbl.setText(
-                self._t("enhance_decoding_active", backend=self._enhance_last_label)
-            )
+            enh_tip = self._t("enhance_decoding_active", backend=self._enhance_last_label)
+            if self._enhance_last_detail:
+                enh_tip = f"{enh_tip}\n{self._enhance_last_detail}"
         else:
-            self._enhance_hint_lbl.setText(self._t("enhance_decoding_hint"))
+            enh_tip = self._t("enhance_decoding_hint")
+        self._enhance_lbl.setToolTip(enh_tip)
+        self._enhance_track.setToolTip(enh_tip)
         self._btn_enhance_off.setText(self._t("enhance_off"))
         self._btn_enhance_on.setText(self._t("enhance_on"))
         self._optimize_lbl.setText(self._t("optimize_mode_label"))
@@ -1815,6 +1919,16 @@ class HardSubApp(QMainWindow):
         self._btn_opt_balanced.setText(self._t("opt_balanced"))
         self._btn_opt_turbo.setText(self._t("opt_turbo"))
         self._update_optimize_buttons()
+        self._accuracy_lbl.setText(self._t("accuracy_mode_label"))
+        self._btn_acc_fast.setText(self._t("acc_fast"))
+        self._btn_acc_balanced.setText(self._t("acc_balanced"))
+        self._btn_acc_accurate.setText(self._t("acc_accurate"))
+        self._update_accuracy_buttons()
+        self._script_lbl.setText(self._t("script_mode_label"))
+        self._btn_script_auto.setText(self._t("script_auto"))
+        self._btn_script_simp.setText(self._t("script_simp"))
+        self._btn_script_trad.setText(self._t("script_trad"))
+        self._update_script_buttons()
 
         # Extract screen
         self._extract_title_lbl.setText(self._t("extract_title"))
@@ -1928,6 +2042,8 @@ class HardSubApp(QMainWindow):
             self._load_video_path(path)
 
     def _load_video_path(self, path: str) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            return
         try:
             info = inspect_video(path)
         except Exception as exc:
@@ -1935,6 +2051,12 @@ class HardSubApp(QMainWindow):
             return
         self._video_path = path
         self._video_info = info
+        # Clear stale results from any previous video so exports never cross-contaminate.
+        self._segments = []
+        self._row_to_seg_idx = []
+        self._selected_seg_idx = None
+        self._last_done_stats = None
+        self._refresh_table()
         dur = _format_duration_short(info.duration_ms)
         self._preview_file_lbl.setText(
             f"{Path(path).name} · {info.width}×{info.height} · {dur}"
@@ -1976,13 +2098,14 @@ class HardSubApp(QMainWindow):
             target_roi_height=128,
             enhance_contrast=False,
             binarize=False,
-            script_mode=ScriptMode.AUTO,
+            script_mode=self._script_mode,
             roi=self._roi_canvas.roi,
             save_thumbnails=True,
             refine_timestamps=True,
             enhance_decoding=self._enhance_decoding,
             optimize_mode=self._optimize_mode,
             optimize_profile=self._optimize_profile,
+            accuracy_mode=self._accuracy_mode,
         )
 
     def _start_extraction(self) -> None:
@@ -2093,6 +2216,7 @@ class HardSubApp(QMainWindow):
         for seg in segments:
             seg.status = _normalize_status(seg.status)
         self._segments = segments
+        self._selected_seg_idx = None
         self._last_done_stats = stats
         self._refresh_table()
         self._update_footer_left()
@@ -2328,7 +2452,11 @@ class HardSubApp(QMainWindow):
             self, self._t("export_srt"), default_name, "SRT Subtitles (*.srt);;All files (*.*)"
         )
         if out:
-            export_srt(self._segments, out)
+            try:
+                export_srt(self._segments, out)
+            except Exception as exc:
+                QMessageBox.critical(self, self._t("dlg_extract_error"), str(exc))
+                return
             QMessageBox.information(
                 self, self._t("dlg_exported_title"), self._t("dlg_exported_srt_msg", path=out)
             )
@@ -2348,7 +2476,11 @@ class HardSubApp(QMainWindow):
             self, self._t("export_txt"), default_name, "Text File (*.txt);;All files (*.*)"
         )
         if out:
-            export_txt(self._segments, out, include_timestamps=self._txt_include_ts)
+            try:
+                export_txt(self._segments, out, include_timestamps=self._txt_include_ts)
+            except Exception as exc:
+                QMessageBox.critical(self, self._t("dlg_extract_error"), str(exc))
+                return
             QMessageBox.information(
                 self, self._t("dlg_exported_title"), self._t("dlg_exported_txt_msg", path=out)
             )
@@ -2366,12 +2498,16 @@ class HardSubApp(QMainWindow):
             "JSON Session (*.json);;All files (*.*)",
         )
         if out:
-            save_session(
-                out,
-                video_path=self._video_path,
-                config=self._build_config(),
-                segments=self._segments,
-            )
+            try:
+                save_session(
+                    out,
+                    video_path=self._video_path,
+                    config=self._build_config(),
+                    segments=self._segments,
+                )
+            except Exception as exc:
+                QMessageBox.critical(self, self._t("dlg_extract_error"), str(exc))
+                return
             QMessageBox.information(
                 self,
                 self._t("dlg_saved_session_title"),
@@ -2379,6 +2515,8 @@ class HardSubApp(QMainWindow):
             )
 
     def _load_session(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            return
         path, _ = QFileDialog.getOpenFileName(
             self, self._t("open_session"), "", "JSON Session (*.json);;All files (*.*)"
         )
@@ -2392,20 +2530,36 @@ class HardSubApp(QMainWindow):
         if video_path and os.path.exists(video_path):
             self._load_video_path(video_path)
         self._roi_canvas.set_roi(config.roi)
+        # Restore extraction sliders and mode toggles from saved session config.
+        fps_val = max(self._fps_slider.minimum(), min(self._fps_slider.maximum(), int(round(config.sample_fps * 2))))
+        self._fps_slider.setValue(fps_val)
+        self._optimize_mode = bool(config.optimize_mode)
+        if config.optimize_profile in ("eco", "balanced", "turbo"):
+            self._optimize_profile = config.optimize_profile
+        self._update_optimize_buttons()
+        if config.accuracy_mode in ("fast", "balanced", "accurate"):
+            self._accuracy_mode = config.accuracy_mode
+        self._update_accuracy_buttons()
+        self._script_mode = config.script_mode
+        self._update_script_buttons()
         cleaned = []
         for s in segments:
             if s.status == ReviewStatus.IGNORED:
                 continue
             s.status = _normalize_status(s.status)
             cleaned.append(s)
+        self._selected_seg_idx = None
         self._segments = cleaned
         self._refresh_table()
         self._switch_tab("review")
 
     def closeEvent(self, event) -> None:
+        self._pause_event.clear()
         self._stop_event.set()
         if self._worker is not None and self._worker.isRunning():
-            self._worker.wait(2000)
+            self._worker.wait(3000)
+        if self._enhance_worker is not None and self._enhance_worker.isRunning():
+            self._enhance_worker.wait(3000)
         event.accept()
 
 

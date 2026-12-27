@@ -101,12 +101,17 @@ def assemble_lines(raw_items: list[Any]) -> OCRResult:
     if not raw_items:
         return OCRResult(text="", confidence=0.0)
 
+    from .postprocess import is_watermark_text
+
     parsed: list[tuple[float, float, float, str, float]] = []
     for item in raw_items:
         if not item or len(item) < 3:
             continue
         box, text, score = item[0], str(item[1]).strip(), float(item[2])
         if not text:
+            continue
+        # Drop boilerplate copyright watermark boxes before line assembly.
+        if is_watermark_text(text):
             continue
         ys = [float(pt[1]) for pt in box]
         height = max(1.0, max(ys) - min(ys))
@@ -131,20 +136,44 @@ def assemble_lines(raw_items: list[Any]) -> OCRResult:
             lines.append([entry])
 
     joined_lines: list[str] = []
-    scores: list[float] = []
+    weighted_sum = 0.0
+    total_chars = 0
     for line in lines:
         line.sort(key=lambda t: t[1])
-        line_text = " ".join(t[3] for t in line).strip()
+        # Drop tiny isolated single-letter ASCII orphan boxes (e.g. 'a' beside CJK dialogue).
+        if len(line) > 1:
+            has_cjk_box = any(any("\u4e00" <= ch <= "\u9fff" for ch in t[3]) for t in line)
+            if has_cjk_box:
+                line = [
+                    t
+                    for t in line
+                    if not (len(t[3].strip()) == 1 and t[3].strip().isascii() and t[3].strip().isalpha())
+                ]
+        if not line:
+            continue
+        # Join adjacent boxes cleanly: no forced space between CJK characters.
+        parts: list[str] = []
+        for idx, t in enumerate(line):
+            seg = t[3]
+            if idx > 0 and parts:
+                prev_ch = parts[-1][-1]
+                cur_ch = seg[0]
+                if prev_ch.isascii() and prev_ch.isalnum() and cur_ch.isascii() and cur_ch.isalnum():
+                    parts.append(" ")
+            parts.append(seg)
+            w = max(1, len(seg))
+            weighted_sum += t[4] * w
+            total_chars += w
+        line_text = "".join(parts).strip()
         if line_text:
             joined_lines.append(line_text)
-            scores.extend(t[4] for t in line)
 
     if not joined_lines:
         return OCRResult(text="", confidence=0.0)
 
     return OCRResult(
         text="\n".join(joined_lines),
-        confidence=sum(scores) / len(scores),
+        confidence=(weighted_sum / max(1, total_chars)),
     )
 
 
@@ -394,18 +423,19 @@ def _probe_ocr_in_process() -> dict[str, Any]:
 
 
 def _probe_ocr_safe(timeout_sec: int = 55) -> dict[str, Any]:
-    """Run OCR GPU probe in a subprocess (source builds) or in-process (frozen exe)."""
+    """Run OCR GPU probe in an isolated subprocess (both source and frozen builds)."""
     if getattr(sys, "frozen", False):
-        return _probe_ocr_in_process()
-
-    code = (
-        "import json; "
-        "from hardsub_extractor.ocr_engine import _probe_ocr_in_process; "
-        "print('__PROBE_JSON__' + json.dumps(_probe_ocr_in_process()))"
-    )
+        cmd = [sys.executable, "--probe-ocr"]
+    else:
+        code = (
+            "import json; "
+            "from hardsub_extractor.ocr_engine import _probe_ocr_in_process; "
+            "print('__PROBE_JSON__' + json.dumps(_probe_ocr_in_process()))"
+        )
+        cmd = [sys.executable, "-c", code]
     try:
         res = subprocess.run(
-            [sys.executable, "-c", code],
+            cmd,
             capture_output=True,
             text=True,
             timeout=timeout_sec,
@@ -509,6 +539,7 @@ class RapidOCREngine:
         use_gpu_det: bool = True,
         use_gpu_rec: bool = True,
         intra_op_num_threads: int = 2,
+        text_score: float = 0.40,
     ) -> None:
         self.script_mode = script_mode
         self.custom_rec_model_path = custom_rec_model_path.strip()
@@ -517,6 +548,7 @@ class RapidOCREngine:
         self.use_gpu_det = use_gpu_det
         self.use_gpu_rec = use_gpu_rec
         self.intra_op_num_threads = max(1, int(intra_op_num_threads))
+        self.text_score = max(0.05, min(0.95, float(text_score)))
         self._engine: Any = None
         self._fallback_engine: Any = None
         self._fallback_rec_path: str | None = None
@@ -556,6 +588,8 @@ class RapidOCREngine:
                 "det_limit_side_len": 640,
                 "det_limit_type": "max",
                 "intra_op_num_threads": self.intra_op_num_threads,
+                # Lower upstream threshold so our two-tier [0.40, 0.80) review band actually receives detections!
+                "text_score": self.text_score,
             }
             mobile_rec, server_rec, dict_path = find_local_ocr_models()
             if self.custom_rec_model_path:
@@ -605,30 +639,67 @@ class RapidOCREngine:
             profile = "t2s" if self.script_mode == ScriptMode.SIMPLIFIED else "s2t"
             self._converter = OpenCC(profile)
 
+    def _resolve_fallback_paths(self) -> tuple[str | None, str | None]:
+        if self._fallback_rec_path and self._fallback_dict_path:
+            return self._fallback_rec_path, self._fallback_dict_path
+        if self.custom_rec_model_path:
+            return None, None
+        _mobile_rec, server_rec, dict_path = find_local_ocr_models()
+        if server_rec and dict_path:
+            self._fallback_rec_path = server_rec
+            self._fallback_dict_path = dict_path
+            return server_rec, dict_path
+        return None, None
+
+    def _ensure_converter_loaded(self) -> None:
+        if self._converter is None and self.script_mode != ScriptMode.AUTO:
+            from opencc import OpenCC
+
+            profile = "t2s" if self.script_mode == ScriptMode.SIMPLIFIED else "s2t"
+            self._converter = OpenCC(profile)
+
     def _ensure_fallback_loaded(self) -> Any:
-        if self._fallback_engine is None and self._fallback_rec_path and self._fallback_dict_path:
+        rec_path, dict_path = self._resolve_fallback_paths()
+        if self._fallback_engine is None and rec_path and dict_path:
             from rapidocr_onnxruntime import RapidOCR
 
             self._fallback_engine = RapidOCR(
                 use_angle_cls=False,
                 det_limit_side_len=640,
                 det_limit_type="max",
-                intra_op_num_threads=2,
-                rec_model_path=self._fallback_rec_path,
-                rec_keys_path=self._fallback_dict_path,
+                intra_op_num_threads=max(1, self.intra_op_num_threads),
+                text_score=self.text_score,
+                rec_model_path=rec_path,
+                rec_keys_path=dict_path,
             )
+            if self.enhance_decoding:
+                gpu_provider = detect_best_gpu_provider()
+                if gpu_provider is not None:
+                    if self.use_gpu_det:
+                        self._try_bind_gpu(
+                            getattr(self._fallback_engine, "text_det", None),
+                            gpu_provider,
+                            (1, 3, 96, 512),
+                        )
+                    if self.use_gpu_rec:
+                        self._try_bind_gpu(
+                            getattr(self._fallback_engine, "text_rec", None),
+                            gpu_provider,
+                            (1, 3, 48, 320),
+                        )
         return self._fallback_engine
 
     def has_server_fallback(self) -> bool:
         """Return True if PP-OCRv5 server recognition model is available for Pass 2."""
-        self._ensure_loaded()
-        return bool(self._fallback_rec_path and self._fallback_dict_path)
+        rec_path, dict_path = self._resolve_fallback_paths()
+        return bool(rec_path and dict_path)
 
     def verify_with_server(self, image_bgr: np.ndarray) -> OCRResult | None:
         """Run the high-accuracy PP-OCRv5 server model on a single hard crop (Pass 2)."""
-        self._ensure_loaded()
-        if not self._fallback_rec_path:
+        rec_path, _dict_path = self._resolve_fallback_paths()
+        if not rec_path:
             return None
+        self._ensure_converter_loaded()
         fb = self._ensure_fallback_loaded()
         if fb is None:
             return None

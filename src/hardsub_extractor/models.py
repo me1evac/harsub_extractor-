@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from typing import Any
 
@@ -76,9 +76,12 @@ class ExtractionConfig:
 
     sample_fps: float = 2.0
     change_threshold: float = 3.5  # Mean abs grayscale diff (0-255) to trigger OCR
-    similarity_threshold: float = 84.0  # RapidFuzz ratio (0-100) to merge consecutive texts
+    similarity_threshold: float = 84.0  # RapidFuzz ratio (0-100) for short lines (< 6 chars)
+    similarity_threshold_long: float = 80.0  # RapidFuzz ratio (0-100) for longer lines (>= 6 chars)
+    merge_gap_ms: int = 600  # Bridge brief blank/glitched gaps when adjacent text matches
     ambiguous_similarity_low: float = 60.0  # Flag merge ambiguity in [low, similarity_threshold)
-    confidence_threshold: float = 0.80  # >= 0.80 -> auto APPROVED; below -> NEEDS_REVIEW
+    confidence_threshold: float = 0.80  # >= 0.80 -> auto APPROVED; [hard_drop, 0.80) -> NEEDS_REVIEW
+    hard_drop_confidence: float = 0.40  # < 0.40 -> hard-dropped as junk (two-tier filter)
     min_duration_ms: int = 350  # Shorter segments -> NEEDS_REVIEW
     target_roi_height: int = 128  # Downscale huge ROIs to speed up CPU OCR (0 = disable)
     enhance_contrast: bool = False  # Optional CLAHE + sharpening for faint/outlined subs
@@ -94,6 +97,7 @@ class ExtractionConfig:
     enhance_decoding: bool = False  # GPU hwaccel video decode + GPU OCR provider when available
     optimize_mode: bool = False  # Hybrid smart chunking + faster decode/refine tuning
     optimize_profile: str = "balanced"  # "eco" | "balanced" | "turbo"
+    accuracy_mode: str = "balanced"  # "fast" | "balanced" | "accurate"
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -103,11 +107,15 @@ class ExtractionConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ExtractionConfig:
-        raw = dict(data)
+        valid_names = {f.name for f in fields(cls)}
+        raw = {k: v for k, v in data.items() if k in valid_names}
         if "roi" in raw and isinstance(raw["roi"], dict):
             raw["roi"] = ROIRect.from_dict(raw["roi"])
         if "script_mode" in raw and isinstance(raw["script_mode"], str):
-            raw["script_mode"] = ScriptMode(raw["script_mode"])
+            try:
+                raw["script_mode"] = ScriptMode(raw["script_mode"])
+            except ValueError:
+                raw["script_mode"] = ScriptMode.AUTO
         return cls(**raw)
 
 

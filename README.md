@@ -113,6 +113,7 @@ Copy-Item ".uv\pyinstaller_dist\HardSubExtractor\*" $exportDir -Recurse -Force
 Copy-Item "bin\ffmpeg.exe" "$exportDir\ffmpeg.exe" -Force
 Copy-Item "models" "$exportDir\models" -Recurse -Force
 Copy-Item "locales" "$exportDir\locales" -Recurse -Force
+Copy-Item "configs" "$exportDir\configs" -Recurse -Force
 ```
 
 Your resulting production folder will contain:
@@ -120,6 +121,7 @@ Your resulting production folder will contain:
 - `ffmpeg.exe` — bundled FFmpeg with hardware-decode support
 - `models\` — PP-OCRv5 ONNX models & dictionary
 - `locales\` — editable `en.json` and `vi.json`
+- `configs\` — editable `typo_map.json` (OCR typo corrections)
 - `_internal\` — Python runtime, PySide6, OpenCV, ONNX Runtime DirectML (`DirectML.dll`), RapidOCR, OpenCC, RapidFuzz
 
 Zip or copy that entire folder to run on any Windows 10/11 PC without installing Python, FFmpeg, or any libraries.

@@ -12,6 +12,9 @@ src_dir = os.path.join(project_dir, "src")
 datas = [
     (os.path.join(project_dir, "locales"), "locales"),
 ]
+configs_local = os.path.join(project_dir, "configs")
+if os.path.isdir(configs_local):
+    datas.append((configs_local, "configs"))
 datas += collect_data_files("rapidocr_onnxruntime")
 datas += collect_data_files("opencc")
 datas += collect_data_files("onnxruntime")

@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -41,7 +42,12 @@ from .models import (
     SubtitleSegment,
 )
 from .ocr_engine import RapidOCREngine
-from .postprocess import is_hallucinated_non_cjk, merge_detections
+from .postprocess import (
+    clean_subtitle_text,
+    coalesce_segments,
+    is_hallucinated_non_cjk,
+    merge_detections,
+)
 from .preprocessing import (
     build_subtitle_mask,
     compute_diff_signature,
@@ -77,7 +83,7 @@ def inspect_video(video_path: str | Path) -> VideoInfo:
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-        if fps <= 0.0 or np.isnan(fps):
+        if fps <= 0.0 or np.isnan(fps) or np.isinf(fps):
             fps = 25.0
         frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         duration_ms = int(round((frame_count / fps) * 1000.0)) if frame_count > 0 else 0
@@ -340,6 +346,10 @@ def diagnose_hwaccel_decode(ffmpeg_bin: str | None = None) -> tuple[bool, str, s
             pass
 
 
+_PTS_TIME_RE = re.compile(r"pts_time:(-?[0-9]+(?:\.[0-9]+)?)")
+_SHOWINFO_N_RE = re.compile(r"\bn:\s*(\d+)\b")
+
+
 def _iter_roi_frames_ffmpeg(
     ffmpeg_bin: str,
     video_path: str,
@@ -352,31 +362,43 @@ def _iter_roi_frames_ffmpeg(
     *,
     use_hwaccel: bool = False,
 ) -> Iterator[tuple[int, int, np.ndarray]]:
-    """Yield (frame_idx, timestamp_ms, roi_bgr) using FFmpeg fast crop+scale pipe."""
+    """Yield (frame_idx, timestamp_ms, roi_bgr) using FFmpeg fast crop+scale pipe.
+
+    Uses FFmpeg's `showinfo=checksum=0` with `-nostats` to match each rawvideo frame
+    against its exact container PTS by frame index `n`, preventing permanent queue
+    desync if stderr stalls transiently and avoiding VFR drift.
+    """
     x1, y1, x2, y2 = config.roi.to_pixels(info.width, info.height)
-    crop_w = max(16, x2 - x1)
-    crop_h = max(16, y2 - y1)
+    crop_w = min(info.width, max(16, x2 - x1))
+    crop_h = min(info.height, max(16, y2 - y1))
+    x1 = max(0, min(x1, info.width - crop_w))
+    y1 = max(0, min(y1, info.height - crop_h))
     out_h = config.target_roi_height if config.target_roi_height > 0 and crop_h > config.target_roi_height else crop_h
     out_w = max(16, int(round(crop_w * (out_h / float(crop_h)))))
     out_w += out_w % 2
     out_h += out_h % 2
 
-    cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error"]
+    cmd = [ffmpeg_bin, "-hide_banner", "-nostats", "-loglevel", "info"]
     hw_name = ""
     if use_hwaccel:
         hw_flags, hw_name = _hwaccel_args()
         cmd += hw_flags
     if start_ms > 0:
-        cmd += ["-ss", f"{start_ms / 1000.0:.3f}"]
+        cmd += ["-accurate_seek", "-ss", f"{start_ms / 1000.0:.3f}"]
     cmd += ["-i", video_path]
     if end_ms > start_ms:
         cmd += ["-t", f"{(end_ms - start_ms) / 1000.0:.3f}"]
 
     if use_hwaccel and hw_name in ("D3D11VA", "VA-API"):
-        # Keep decoded frames on GPU until AFTER fps sampling (93% less GPU->CPU copy!)
-        vf = f"fps={sample_fps:.4f},hwdownload,format=nv12,crop={crop_w}:{crop_h}:{x1}:{y1},scale={out_w}:{out_h}"
+        vf = (
+            f"fps={sample_fps:.4f},showinfo=checksum=0,"
+            f"hwdownload,format=nv12,crop={crop_w}:{crop_h}:{x1}:{y1},scale={out_w}:{out_h}"
+        )
     else:
-        vf = f"fps={sample_fps:.4f},crop={crop_w}:{crop_h}:{x1}:{y1},scale={out_w}:{out_h}"
+        vf = (
+            f"fps={sample_fps:.4f},showinfo=checksum=0,"
+            f"crop={crop_w}:{crop_h}:{x1}:{y1},scale={out_w}:{out_h}"
+        )
     cmd += [
         "-vf",
         vf,
@@ -393,20 +415,20 @@ def _iter_roi_frames_ffmpeg(
         stderr=subprocess.PIPE,
         creationflags=creationflags,
     )
-    stderr_chunks: list[bytes] = []
+    pts_queue: queue.Queue[tuple[int, float]] = queue.Queue()
 
     def _drain_stderr() -> None:
         if proc.stderr is None:
             return
-        total = 0
         try:
-            while True:
-                chunk = proc.stderr.read(512)
-                if not chunk:
-                    break
-                if total < 4096:
-                    stderr_chunks.append(chunk[: max(0, 4096 - total)])
-                    total += len(chunk)
+            for raw_line in iter(proc.stderr.readline, b""):
+                if b"pts_time:" in raw_line:
+                    line = raw_line.decode("ascii", errors="ignore")
+                    m_pts = _PTS_TIME_RE.search(line)
+                    if m_pts:
+                        m_n = _SHOWINFO_N_RE.search(line)
+                        f_n = int(m_n.group(1)) if m_n else -1
+                        pts_queue.put((f_n, float(m_pts.group(1))))
         except Exception:
             pass
 
@@ -415,6 +437,8 @@ def _iter_roi_frames_ffmpeg(
     frame_bytes = out_w * out_h * 3
     step_ms = 1000.0 / sample_fps
     idx = 0
+    pts_base_ms: int | None = None
+    pending_pts: tuple[int, float] | None = None
     try:
         assert proc.stdout is not None
         while True:
@@ -423,7 +447,40 @@ def _iter_roi_frames_ffmpeg(
             raw = proc.stdout.read(frame_bytes)
             if len(raw) < frame_bytes:
                 break
-            ts_ms = start_ms + int(round(idx * step_ms))
+            fallback_ms = start_ms + int(round(idx * step_ms))
+            ts_ms = fallback_ms
+
+            # Match frame index `idx` cleanly against `showinfo` (dropping stale entries).
+            deadline = time.monotonic() + 0.05
+            while True:
+                item = pending_pts
+                pending_pts = None
+                if item is None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    try:
+                        item = pts_queue.get(timeout=rem)
+                    except queue.Empty:
+                        break
+                f_n, pts_sec = item
+                if f_n >= 0 and f_n < idx:
+                    # Stale delayed PTS for an earlier frame: discard instead of shifting!
+                    continue
+                if f_n >= 0 and f_n > idx:
+                    # Ahead of current frame: hold for later frame.
+                    pending_pts = item
+                    break
+                raw_ms = int(round(pts_sec * 1000.0))
+                if pts_base_ms is None:
+                    # Detect whether container emitted 0-based or stream-absolute PTS.
+                    if start_ms > 2000 and raw_ms > start_ms // 2:
+                        pts_base_ms = 0
+                    else:
+                        pts_base_ms = start_ms
+                ts_ms = max(0, pts_base_ms + raw_ms)
+                break
+
             frame_idx = int(round((ts_ms / 1000.0) * info.fps))
             roi_bgr = np.frombuffer(raw, dtype=np.uint8).reshape((out_h, out_w, 3)).copy()
             yield frame_idx, ts_ms, roi_bgr
@@ -435,6 +492,16 @@ def _iter_roi_frames_ffmpeg(
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
         stderr_thread.join(timeout=1)
 
 
@@ -481,7 +548,8 @@ def _iter_roi_frames_opencv(
                 break
             ts_ms = _safe_frame_timestamp_ms(cap, frame_idx, info.fps, last_valid_ms)
             last_valid_ms = ts_ms
-            yield frame_idx, ts_ms, crop_roi(frame, config.roi)
+            # Copy the cropped ROI so full 1080p/4K frames are never pinned in event_queue!
+            yield frame_idx, ts_ms, crop_roi(frame, config.roi).copy()
             frame_idx += 1
     finally:
         cap.release()
@@ -525,8 +593,15 @@ def build_video_chunks(
     end_ms: int,
     chunk_count: int,
     overlap_ms: int = CHUNK_OVERLAP_MS,
+    *,
+    step_ms: int | None = None,
 ) -> list[tuple[int, int]]:
-    """Split [start_ms, end_ms] into equal chunks with trailing overlap."""
+    """Split [start_ms, end_ms] into equal chunks with trailing overlap.
+
+    When `step_ms` is given, every non-initial chunk start is snapped onto the
+    same sampling grid as `start_ms` to prevent systematic timestamp offset
+    (e.g. +66ms drift across chunks).
+    """
     total = max(0, end_ms - start_ms)
     n = max(1, int(chunk_count))
     if n == 1 or total <= 0:
@@ -534,8 +609,17 @@ def build_video_chunks(
     span = total / float(n)
     chunks: list[tuple[int, int]] = []
     for i in range(n):
-        c_start = start_ms + int(round(i * span))
-        c_end = end_ms if i == n - 1 else min(end_ms, start_ms + int(round((i + 1) * span)) + overlap_ms)
+        raw_start = start_ms + int(round(i * span))
+        if i > 0 and step_ms and step_ms > 0:
+            offset = raw_start - start_ms
+            c_start = start_ms + int(round(offset / float(step_ms))) * step_ms
+        else:
+            c_start = raw_start
+        c_end = (
+            end_ms
+            if i == n - 1
+            else min(end_ms, start_ms + int(round((i + 1) * span)) + overlap_ms)
+        )
         if c_end > c_start:
             chunks.append((c_start, c_end))
     return chunks
@@ -545,26 +629,93 @@ def _strip_edge_punct(text: str) -> str:
     return text.strip().strip("。.…·,，!！?？ ")
 
 
-def _dedupe_overlap_detections(detections: list[RawDetection]) -> list[RawDetection]:
-    """Merge near-duplicate detections produced inside chunk overlap windows."""
+_MAX_LOW_CONF_CACHE = 1500
+
+
+def _encode_jpeg_bytes(img_bgr: np.ndarray, quality: int = 88) -> bytes | None:
+    ok, buf = cv2.imencode(".jpg", img_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    return buf.tobytes() if ok else None
+
+
+def _decode_jpeg_bytes(data: bytes) -> np.ndarray | None:
+    arr = np.frombuffer(data, dtype=np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    return img
+
+
+def _safe_queue_put(
+    q: queue.Queue,
+    item: Any,
+    stop_event: threading.Event | None,
+    worker_error: list[BaseException],
+) -> bool:
+    """Put onto a bounded queue without deadlocking if OCR worker(s) crashed or stopped."""
+    while True:
+        if worker_error:
+            return False
+        if stop_event is not None and stop_event.is_set():
+            return False
+        try:
+            q.put(item, timeout=0.25)
+            return True
+        except queue.Full:
+            continue
+
+
+def _safe_queue_send_sentinels(q: queue.Queue, count: int) -> None:
+    """Drain backlog if needed and push shutdown sentinels without blocking forever."""
+    for _ in range(max(1, count)):
+        while True:
+            try:
+                q.put_nowait(None)
+                break
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.task_done()
+                except queue.Empty:
+                    break
+
+
+def _in_overlap_windows(ts_ms: int, windows: list[tuple[int, int]]) -> bool:
+    return any(w_s <= ts_ms <= w_e for w_s, w_e in windows)
+
+
+def _dedupe_overlap_detections(
+    detections: list[RawDetection],
+    overlap_windows: list[tuple[int, int]] | None = None,
+) -> list[RawDetection]:
+    """Merge near-duplicate detections STRICTLY inside chunk overlap windows.
+
+    Leaving `overlap_windows=None` falls back to global deduplication for direct callers.
+    """
     from rapidfuzz import fuzz
 
     deduped: list[RawDetection] = []
     for det in detections:
         if deduped and det.text and deduped[-1].text:
             prev = deduped[-1]
-            if abs(det.timestamp_ms - prev.timestamp_ms) <= 1200:
+            in_scope = overlap_windows is None or (
+                _in_overlap_windows(prev.timestamp_ms, overlap_windows)
+                and _in_overlap_windows(det.timestamp_ms, overlap_windows)
+            )
+            if in_scope and abs(det.timestamp_ms - prev.timestamp_ms) <= 1200:
                 a = _strip_edge_punct(prev.text)
                 b = _strip_edge_punct(det.text)
                 is_dup = (
                     det.text == prev.text
-                    or (a and b and (a in b or b in a))
-                    or (a and b and fuzz.ratio(a, b) >= 60.0)
+                    or (a and b and fuzz.ratio(a, b) >= 65.0)
+                    or (
+                        a
+                        and b
+                        and min(len(a), len(b)) >= 2
+                        and (min(len(a), len(b)) / float(max(len(a), len(b)))) >= 0.6
+                        and (a in b or b in a)
+                    )
                 )
                 if is_dup:
-                    # Keep the richer/higher-confidence reading and preserve full time span.
                     keep_new = (
-                        len(b) > len(a)
+                        (len(b) > len(a) and det.confidence >= prev.confidence - 0.08)
                         or (len(b) == len(a) and det.confidence > prev.confidence)
                     )
                     best = det if keep_new else prev
@@ -593,14 +744,27 @@ def _run_pass1_ocr(ocr_engine: Any, prep: np.ndarray) -> Any:
 
 def _run_pass2_server_verify(
     segments: list[SubtitleSegment],
-    low_conf_rois: dict[int, np.ndarray],
+    low_conf_rois: dict[int, bytes | np.ndarray],
     ocr_engine: Any,
     config: ExtractionConfig,
     stats: ExtractionStats,
     *,
-    conf_threshold: float = 0.85,
+    conf_threshold: float | None = None,
+    stop_event: threading.Event | None = None,
 ) -> None:
-    """Pass 2: run PP-OCRv5 server ONLY once per final merged low-confidence segment."""
+    """Pass 2: run PP-OCRv5 server ONLY once per final merged low-confidence segment.
+
+    Accepts either JPEG-compressed `bytes` (low RAM for long videos) or raw ndarrays
+    (unit tests / direct callers). Cancellable via `stop_event`.
+    """
+    acc = (getattr(config, "accuracy_mode", "balanced") or "balanced").strip().lower()
+    if acc == "fast":
+        return
+    if conf_threshold is None:
+        conf_threshold = 0.95 if acc == "accurate" else 0.85
+    short_len = 3 if acc == "accurate" else 2
+    short_thr = 0.98 if acc == "accurate" else 0.92
+
     if not low_conf_rois or not hasattr(ocr_engine, "verify_with_server"):
         return
     has_fb = getattr(ocr_engine, "has_server_fallback", None)
@@ -610,62 +774,119 @@ def _run_pass2_server_verify(
     t0 = time.monotonic()
     calls = 0
     for seg in segments:
+        if stop_event is not None and stop_event.is_set():
+            break
         stripped = _strip_edge_punct(seg.text)
         needs_verify = seg.confidence < conf_threshold or (
-            len(stripped) <= 2 and seg.confidence < 0.92
+            len(stripped) <= short_len and seg.confidence < short_thr
         )
         if not needs_verify:
             continue
-        # Pick the closest cached crop inside this segment's window.
         candidate_ts = [
             ts for ts in low_conf_rois if seg.start_ms - 600 <= ts <= seg.end_ms + 600
         ]
         if not candidate_ts:
             continue
         best_ts = min(candidate_ts, key=lambda ts: abs(ts - seg.start_ms))
-        prep = low_conf_rois.get(best_ts)
+        cached = low_conf_rois.get(best_ts)
+        if cached is None:
+            continue
+        prep = _decode_jpeg_bytes(cached) if isinstance(cached, (bytes, bytearray)) else cached
         if prep is None:
             continue
         srv_res = ocr_engine.verify_with_server(prep)
         calls += 1
         if srv_res is not None and srv_res.text and not is_hallucinated_non_cjk(srv_res.text):
             if srv_res.confidence >= max(0.35, seg.confidence - 0.15):
-                seg.text = srv_res.text
+                seg.text = clean_subtitle_text(srv_res.text)
                 seg.confidence = srv_res.confidence
-                # Refresh review status if confidence crossed threshold.
                 if seg.confidence >= config.confidence_threshold and seg.reasons:
                     seg.reasons = [r for r in seg.reasons if "Low confidence" not in r]
                     if not seg.reasons:
                         seg.status = ReviewStatus.APPROVED
-    # Coalesce adjacent segments that became identical/substrings after Pass 2 server fixes.
     if len(segments) > 1:
-        merged_after: list[SubtitleSegment] = []
-        for seg in segments:
-            if merged_after:
-                prev = merged_after[-1]
-                a = _strip_edge_punct(prev.text)
-                b = _strip_edge_punct(seg.text)
-                gap = seg.start_ms - prev.end_ms
-                if gap <= 300 and a and b and (a == b or a in b or b in a):
-                    if len(b) > len(a) or (len(b) == len(a) and seg.confidence > prev.confidence):
-                        prev.text = seg.text
-                    prev.end_ms = max(prev.end_ms, seg.end_ms)
-                    prev.confidence = max(prev.confidence, seg.confidence)
-                    prev.ocr_count += seg.ocr_count
-                    if prev.confidence >= config.confidence_threshold:
-                        prev.reasons = [r for r in prev.reasons if "Low confidence" not in r]
-                    if (prev.end_ms - prev.start_ms) >= config.min_duration_ms:
-                        prev.reasons = [r for r in prev.reasons if "Short duration" not in r]
-                    if not prev.reasons:
-                        prev.status = ReviewStatus.APPROVED
-                    continue
-            merged_after.append(seg)
-        if len(merged_after) != len(segments):
-            for idx, s in enumerate(merged_after, start=1):
-                s.index = idx
-            segments[:] = merged_after
+        segments[:] = coalesce_segments(segments, config)
     stats.pass2_calls = calls
     stats.pass2_sec = time.monotonic() - t0
+
+
+def _refine_segment_boundaries(
+    video_path: str,
+    segments: list[SubtitleSegment],
+    info: VideoInfo,
+    config: ExtractionConfig,
+    stats: ExtractionStats,
+    *,
+    max_steps: int = 5,
+    stop_event: threading.Event | None = None,
+) -> None:
+    """Post-OCR boundary refinement (runs on idle CPU, cancellable via `stop_event`)."""
+    if not segments or not config.refine_timestamps:
+        return
+    if (getattr(config, "accuracy_mode", "balanced") or "balanced").strip().lower() == "fast":
+        return
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        return
+    t0 = time.monotonic()
+    step_ms = int(round(1000.0 / max(0.25, config.sample_fps)))
+    fps = max(1.0, info.fps)
+    has_frame_count = info.frame_count > 0
+
+    def _ms_to_frame(ms: int) -> int:
+        f = max(0, int(round((ms / 1000.0) * fps)))
+        return min(info.frame_count - 1, f) if has_frame_count else f
+
+    def _read_mask(f_idx: int) -> np.ndarray | None:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            return None
+        return build_subtitle_mask(crop_roi(frame, config.roi))
+
+    try:
+        prev_end_ms = 0
+        for idx, seg in enumerate(segments):
+            if stop_event is not None and stop_event.is_set():
+                break
+            next_start_ms = segments[idx + 1].start_ms if idx + 1 < len(segments) else None
+            # 1. Start boundary: search backward [max(prev_end, start - step), start] for appearance.
+            f_hi = _ms_to_frame(seg.start_ms)
+            f_lo = _ms_to_frame(max(prev_end_ms, seg.start_ms - step_ms))
+            if f_hi > f_lo + 1:
+                m_lo = _read_mask(f_lo)
+                m_hi = _read_mask(f_hi)
+                if m_lo is not None and m_hi is not None and measure_mask_change(m_lo, m_hi) >= 20.0:
+                    new_start = _refine_transition_ms(
+                        cap, f_lo, f_hi, m_lo, m_hi, config.roi, fps, seg.start_ms, max_steps=max_steps
+                    )
+                    seg.start_ms = max(prev_end_ms, min(seg.end_ms - 50, new_start))
+
+            # 2. End boundary: search FORWARD [end, min(next_start, end + step)] for disappearance!
+            # Searching backward collapsed short subtitles down to 70-130ms (Fix B).
+            end_cap_ms = (
+                min(next_start_ms, seg.end_ms + step_ms)
+                if next_start_ms is not None
+                else seg.end_ms + step_ms
+            )
+            if info.duration_ms > 0:
+                end_cap_ms = min(end_cap_ms, info.duration_ms)
+            f_end_lo = _ms_to_frame(seg.end_ms)
+            f_end_hi = _ms_to_frame(max(seg.end_ms, end_cap_ms))
+            if f_end_hi > f_end_lo + 1:
+                m_lo = _read_mask(f_end_lo)
+                m_hi = _read_mask(f_end_hi)
+                if m_lo is not None and m_hi is not None and measure_mask_change(m_lo, m_hi) >= 20.0:
+                    new_end = _refine_transition_ms(
+                        cap, f_end_lo, f_end_hi, m_lo, m_hi, config.roi, fps, seg.end_ms, max_steps=max_steps
+                    )
+                    if next_start_ms is not None:
+                        new_end = min(next_start_ms, new_end)
+                    seg.end_ms = max(seg.start_ms + 50, new_end)
+            prev_end_ms = seg.end_ms
+    finally:
+        cap.release()
+        stats.refine_sec += time.monotonic() - t0
 
 
 def _change_threshold_to_mask_diff(change_threshold: float) -> float:
@@ -713,10 +934,8 @@ def extract_subtitles(
 
     sample_fps = max(0.25, float(config.sample_fps))
     frame_step = max(1, int(round(info.fps / sample_fps)))
+    sample_step_ms = max(50, int(round(1000.0 / sample_fps)))
     mask_diff_thr = _change_threshold_to_mask_diff(config.change_threshold)
-    if config.optimize_mode:
-        # Tolerate moving background flicker inside subtitle boxes to cut redundant OCR calls.
-        mask_diff_thr = min(65.0, mask_diff_thr + 12.0)
     refine_max_steps = 5 if config.optimize_mode else 10
 
     total_span_ms = max(0, end_ms - start_ms)
@@ -731,7 +950,7 @@ def extract_subtitles(
         else 1
     )
     chunks = (
-        build_video_chunks(start_ms, end_ms, workers)
+        build_video_chunks(start_ms, end_ms, workers, step_ms=sample_step_ms)
         if config.optimize_mode and workers > 1
         else [(start_ms, end_ms)]
     )
@@ -793,7 +1012,7 @@ def extract_subtitles(
     # 128 cropped ROI events is ~20-120 MB RAM max.
     event_queue: queue.Queue[tuple[int, int, np.ndarray | None] | None] = queue.Queue(maxsize=128)
     det_lock = threading.Lock()
-    low_conf_rois: dict[int, np.ndarray] = {}
+    low_conf_rois: dict[int, bytes] = {}
     worker_error: list[BaseException] = []
 
     def _ocr_worker() -> None:
@@ -822,9 +1041,17 @@ def extract_subtitles(
                 res = _run_pass1_ocr(ocr_engine, prep)
                 stats.ocr_sec += time.monotonic() - t_ocr
                 stats.ocr_calls += 1
-                if res.text and res.confidence < 0.92:
-                    with det_lock:
-                        low_conf_rois[ev_s] = prep
+                cache_thr = 0.98 if config.accuracy_mode == "accurate" else 0.92
+                if (
+                    res.text
+                    and config.accuracy_mode != "fast"
+                    and res.confidence < cache_thr
+                    and len(low_conf_rois) < _MAX_LOW_CONF_CACHE
+                ):
+                    jpg = _encode_jpeg_bytes(prep)
+                    if jpg is not None:
+                        with det_lock:
+                            low_conf_rois[ev_s] = jpg
                 live_ocr_label = getattr(ocr_engine, "active_provider_label", "CPU")
                 stats.accel_label = (
                     f"{decode_label} + {live_ocr_label}"
@@ -864,8 +1091,8 @@ def extract_subtitles(
         final_end = next_start_ms if next_start_ms is not None else ev_end_ms
         if final_end <= ev_start_ms:
             final_end = ev_start_ms + max(50, int(round(1000.0 / sample_fps)))
-        # Hand off the sharpest event frame to the parallel OCR worker via RAM queue
-        event_queue.put((ev_start_ms, final_end, ev_best_roi))
+        # Hand off the sharpest event frame safely (never deadlocks on OCR worker crash).
+        _safe_queue_put(event_queue, (ev_start_ms, final_end, ev_best_roi), stop_event, worker_error)
         stats.queue_depth = event_queue.qsize()
         ev_mask = None
         ev_best_roi = None
@@ -936,6 +1163,14 @@ def extract_subtitles(
         for frame_idx, timestamp_ms, roi_bgr in frame_iter:
             if worker_error:
                 raise worker_error[0]
+            if stop_event is not None and stop_event.is_set():
+                break
+            while pause_event is not None and pause_event.is_set():
+                if stop_event is not None and stop_event.is_set():
+                    break
+                time.sleep(0.1)
+            if stop_event is not None and stop_event.is_set():
+                break
             stats.current_ms = max(0, timestamp_ms - start_ms)
             stats.sampled_frames += 1
 
@@ -958,7 +1193,7 @@ def extract_subtitles(
                     )
                     stats.refine_sec += time.monotonic() - t_ref
                     flush_active_event(next_start_ms=close_ms)
-                    event_queue.put((close_ms, close_ms, None))
+                    _safe_queue_put(event_queue, (close_ms, close_ms, None), stop_event, worker_error)
                 stats.skipped_unchanged += 1
                 prev_blank_mask = mask
                 prev_blank_frame_idx = frame_idx
@@ -1066,8 +1301,8 @@ def extract_subtitles(
                         )
             flush_active_event(next_start_ms=eof_ms)
     finally:
-        # Signal OCR worker to drain RAM queue and exit cleanly
-        event_queue.put(None)
+        # Signal OCR worker without ever deadlocking on a full queue.
+        _safe_queue_send_sentinels(event_queue, 1)
         ocr_thread.join(timeout=300)
         stats.queue_depth = 0
         if refine_cap is not None:
@@ -1084,8 +1319,15 @@ def extract_subtitles(
         config,
         last_frame_ms=end_ms if end_ms > 0 else None,
     )
-    _run_pass2_server_verify(segments, low_conf_rois, ocr_engine, config, stats)
+    _run_pass2_server_verify(
+        segments, low_conf_rois, ocr_engine, config, stats, stop_event=stop_event
+    )
     low_conf_rois.clear()
+    # Run post-OCR boundary refinement on idle CPU (zero contention with OCR workers!).
+    if config.optimize_mode:
+        _refine_segment_boundaries(
+            path_str, segments, info, config, stats, max_steps=5, stop_event=stop_event
+        )
     stats.segments_found = len(segments)
     stats.flagged_count = sum(1 for s in segments if s.needs_review)
     stats.elapsed_sec = time.monotonic() - t0
@@ -1121,7 +1363,7 @@ def _extract_subtitles_chunked(
     detections: list[RawDetection] = []
     det_lock = threading.Lock()
     stats_lock = threading.Lock()
-    low_conf_rois: dict[int, np.ndarray] = {}
+    low_conf_rois: dict[int, bytes] = {}
     worker_error: list[BaseException] = []
     event_queue: queue.Queue[tuple[int, int, np.ndarray | None] | None] = queue.Queue(maxsize=128)
     decode_label = hwaccel_args()[1] if (ffmpeg_bin is not None and config.enhance_decoding) else "CPU"
@@ -1133,32 +1375,40 @@ def _extract_subtitles_chunked(
     if checkpoint_path is not None:
         chunk_dir.mkdir(parents=True, exist_ok=True)
 
-    # In Optimize Mode on >=2 physical cores, use 2 lightweight t=1 OCR workers
-    # (measured 1.55x faster than a single t=2 session on dual-core CPUs!).
+    # In Optimize Mode on >=2 CPU cores WITHOUT active DirectML GPU OCR, use 2
+    # lightweight t=1 CPU OCR workers (measured 1.55x faster than 1x t=2 on dual-core CPUs).
+    # Never duplicate DirectML GPU sessions on the same adapter.
+    using_gpu_ocr = bool(
+        config.enhance_decoding
+        and isinstance(ocr_engine, RapidOCREngine)
+        and (ocr_engine.use_gpu_det or ocr_engine.use_gpu_rec)
+    )
     ocr_workers: list[Any] = [ocr_engine]
     if (
         config.optimize_mode
+        and not using_gpu_ocr
         and isinstance(ocr_engine, RapidOCREngine)
         and (os.cpu_count() or 2) >= 2
     ):
-        # Create a dedicated pair of t=1 engines so ORT threads never thrash each other.
         e_a = RapidOCREngine(
             script_mode=config.script_mode,
             custom_rec_model_path=config.custom_rec_model_path,
             custom_rec_keys_path=config.custom_rec_keys_path,
-            enhance_decoding=config.enhance_decoding,
-            use_gpu_det=ocr_engine.use_gpu_det,
-            use_gpu_rec=ocr_engine.use_gpu_rec,
+            enhance_decoding=False,
+            use_gpu_det=False,
+            use_gpu_rec=False,
             intra_op_num_threads=1,
+            text_score=ocr_engine.text_score,
         )
         e_b = RapidOCREngine(
             script_mode=config.script_mode,
             custom_rec_model_path=config.custom_rec_model_path,
             custom_rec_keys_path=config.custom_rec_keys_path,
-            enhance_decoding=config.enhance_decoding,
-            use_gpu_det=ocr_engine.use_gpu_det,
-            use_gpu_rec=ocr_engine.use_gpu_rec,
+            enhance_decoding=False,
+            use_gpu_det=False,
+            use_gpu_rec=False,
             intra_op_num_threads=1,
+            text_score=ocr_engine.text_score,
         )
         ocr_workers = [e_a, e_b]
 
@@ -1187,9 +1437,17 @@ def _extract_subtitles_chunked(
                     t_ocr = time.monotonic()
                     res = _run_pass1_ocr(worker_eng, prep)
                     ocr_dt = time.monotonic() - t_ocr
-                    if res.text and res.confidence < 0.92:
-                        with det_lock:
-                            low_conf_rois[ev_s] = prep
+                    cache_thr = 0.98 if config.accuracy_mode == "accurate" else 0.92
+                    if (
+                        res.text
+                        and config.accuracy_mode != "fast"
+                        and res.confidence < cache_thr
+                        and len(low_conf_rois) < _MAX_LOW_CONF_CACHE
+                    ):
+                        jpg = _encode_jpeg_bytes(prep)
+                        if jpg is not None:
+                            with det_lock:
+                                low_conf_rois[ev_s] = jpg
                     live_ocr_label = getattr(worker_eng, "active_provider_label", "CPU")
                     with stats_lock:
                         stats.ocr_sec += ocr_dt
@@ -1261,18 +1519,22 @@ def _extract_subtitles_chunked(
             final_end = next_ms if next_ms is not None else ev_end_ms
             if final_end <= ev_start_ms:
                 final_end = ev_start_ms + max(50, int(round(1000.0 / sample_fps)))
-            event_queue.put((ev_start_ms, final_end, ev_best_roi))
+            _safe_queue_put(event_queue, (ev_start_ms, final_end, ev_best_roi), stop_event, worker_error)
             ev_mask = None
             ev_best_roi = None
             ev_best_sharp = -1.0
 
         for _frame_idx, ts_ms, roi_bgr in frame_iter:
+            if worker_error:
+                break
             if stop_event is not None and stop_event.is_set():
                 break
             while pause_event is not None and pause_event.is_set():
                 if stop_event is not None and stop_event.is_set():
                     break
                 time.sleep(0.1)
+            if stop_event is not None and stop_event.is_set():
+                break
             mask = build_subtitle_mask(roi_bgr)
             has_text = has_subtitle_like_content(mask)
             with stats_lock:
@@ -1281,7 +1543,7 @@ def _extract_subtitles_chunked(
             if not has_text:
                 if ev_best_roi is not None:
                     _flush(next_ms=ts_ms)
-                    event_queue.put((ts_ms, ts_ms, None))
+                    _safe_queue_put(event_queue, (ts_ms, ts_ms, None), stop_event, worker_error)
                 with stats_lock:
                     stats.skipped_unchanged += 1
             elif ev_best_roi is None:
@@ -1291,7 +1553,7 @@ def _extract_subtitles_chunked(
                 ev_best_roi = roi_bgr
                 ev_best_sharp = compute_sharpness(roi_bgr)
             else:
-                if measure_mask_change_stable(ev_mask, mask) < mask_diff_thr:
+                if measure_mask_change(ev_mask, mask) < mask_diff_thr:
                     with stats_lock:
                         stats.skipped_unchanged += 1
                     ev_end_ms = ts_ms
@@ -1338,8 +1600,7 @@ def _extract_subtitles_chunked(
             for fut in futs:
                 fut.result()
     finally:
-        for _ in ocr_threads:
-            event_queue.put(None)
+        _safe_queue_send_sentinels(event_queue, len(ocr_threads))
         for th in ocr_threads:
             th.join(timeout=300)
         stats.queue_depth = 0
@@ -1350,19 +1611,30 @@ def _extract_subtitles_chunked(
     with det_lock:
         detections.sort(key=lambda d: (d.timestamp_ms, 0 if d.text else 1))
 
-    deduped = _dedupe_overlap_detections(detections)
+    # Restrict overlap dedup strictly to the actual chunk boundary overlap windows!
+    overlap_windows = [
+        (chunks[i + 1][0] - 250, chunks[i][1] + 250)
+        for i in range(len(chunks) - 1)
+    ]
+    deduped = _dedupe_overlap_detections(detections, overlap_windows=overlap_windows)
 
     segments = merge_detections(
         deduped,
         config,
         last_frame_ms=chunks[-1][1] if chunks else None,
     )
-    _run_pass2_server_verify(segments, low_conf_rois, ocr_engine, config, stats)
+    _run_pass2_server_verify(
+        segments, low_conf_rois, ocr_engine, config, stats, stop_event=stop_event
+    )
     low_conf_rois.clear()
+    # Run post-OCR boundary refinement on idle CPU (zero contention with OCR workers!).
+    _refine_segment_boundaries(
+        path_str, segments, info, config, stats, max_steps=5, stop_event=stop_event
+    )
     stats.segments_found = len(segments)
     stats.flagged_count = sum(1 for s in segments if s.needs_review)
     stats.elapsed_sec = time.monotonic() - t0
-    stats.decode_sec = max(0.0, stats.elapsed_sec)
+    stats.decode_sec = max(0.0, stats.elapsed_sec - stats.refine_sec)
     if checkpoint_path is not None:
         save_session(checkpoint_path, video_path=path_str, config=config, segments=segments)
     if progress_cb is not None:

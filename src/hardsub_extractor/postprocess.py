@@ -1,9 +1,13 @@
-"""Temporal deduplication, merging, and confidence/noise flagging."""
+"""Temporal deduplication, fuzzy merging, voting, two-tier filtering, and typo cleanup."""
 
 from __future__ import annotations
 
+import json
 import re
+import sys
+from collections import defaultdict
 from collections.abc import Iterable
+from pathlib import Path
 
 from rapidfuzz import fuzz
 
@@ -13,15 +17,113 @@ from .models import ExtractionConfig, RawDetection, ReviewStatus, SubtitleSegmen
 _PURE_NOISE_RE = re.compile(r"^[\s\W_]+$", re.UNICODE)
 _HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]", re.UNICODE)
 _HAS_ALNUM_RE = re.compile(r"[A-Za-z0-9]", re.UNICODE)
+_WATERMARK_PHRASES = (
+    "版权视频",
+    "权视频",
+    "禁止商用",
+    "禁止搬运",
+    "严禁搬运",
+    "盗版必究",
+    "未经允许",
+    "原创画过儿",
+    "原创回过儿",
+    "回过儿不凡",
+)
+_WATERMARK_RE = re.compile(
+    "(?:" + "|".join(re.escape(p) for p in _WATERMARK_PHRASES) + r")[，,。.\s]*"
+)
+_LEADING_ORPHAN_ASCII_RE = re.compile(r"^[A-Za-z]\s+(?=[\u4e00-\u9fff\u3400-\u4dbf])")
+
+
+def is_watermark_text(text: str) -> bool:
+    """Return True if an OCR box is a boilerplate copyright/watermark overlay."""
+    compact = re.sub(r"[\s，,。.]", "", text)
+    if not compact:
+        return False
+    return any(p in compact for p in _WATERMARK_PHRASES)
+
+
+def strip_inline_watermarks(text: str) -> str:
+    """Remove known copyright watermark phrases and orphan single-letter prefixes."""
+    cleaned_lines: list[str] = []
+    for raw_line in text.splitlines():
+        line = _WATERMARK_RE.sub("", raw_line).strip()
+        # Strip partial fragments left by watermark OCR (e.g. '止商用 ', '票止间 ').
+        line = re.sub(r"^(?:止商用|顾权视频[，,]?|票止间)\s*", "", line).strip()
+        line = _LEADING_ORPHAN_ASCII_RE.sub("", line).strip()
+        if line:
+            cleaned_lines.append(line)
+    return "\n".join(cleaned_lines)
+_STRIP_COMPARE_PUNCT_RE = re.compile(
+    r"[\s\.,;:!?'" r'"()\[\]{}\-_~`|\\/。，、；：！？…·「」『』《》〈〉【】（）—～]+',
+    re.UNICODE,
+)
+_ELLIPSIS_RE = re.compile(r"(?:\.{2,}|…\.+|\.+…+|……+)")
+_TRAILING_CJK_DOT_RE = re.compile(r"([\u4e00-\u9fff\u3400-\u4dbf])\.$")
+
+# Cached typo map: (path_str, mtime_ns) -> dict[str, str]
+_TYPO_MAP_CACHE: tuple[str, int, dict[str, str]] | None = None
+
+
+def get_typo_map_path() -> Path | None:
+    """Locate editable `configs/typo_map.json` (supports frozen exe and source tree)."""
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / "configs" / "typo_map.json")
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "configs" / "typo_map.json")
+    repo_root = Path(__file__).resolve().parents[2]
+    candidates.extend(
+        [
+            repo_root / "configs" / "typo_map.json",
+            Path.cwd() / "configs" / "typo_map.json",
+        ]
+    )
+    for c in candidates:
+        if c.exists() and c.is_file():
+            return c
+    return None
+
+
+def load_typo_map(path: Path | None = None) -> dict[str, str]:
+    """Load user-editable OCR typo replacement map, cached by file mtime."""
+    global _TYPO_MAP_CACHE
+    target = path or get_typo_map_path()
+    if target is None or not target.exists():
+        return {}
+    try:
+        mtime_ns = target.stat().st_mtime_ns
+        key = str(target.resolve())
+        if _TYPO_MAP_CACHE is not None and _TYPO_MAP_CACHE[0] == key and _TYPO_MAP_CACHE[1] == mtime_ns:
+            return _TYPO_MAP_CACHE[2]
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        data = (
+            {str(k): str(v) for k, v in raw.items() if str(k)}
+            if isinstance(raw, dict)
+            else {}
+        )
+        _TYPO_MAP_CACHE = (key, mtime_ns, data)
+        return data
+    except Exception:
+        return {}
+
+
+def apply_typo_map(text: str, typo_map: dict[str, str] | None = None) -> str:
+    """Apply deterministic OCR typo substitutions in a single longest-first pass."""
+    mapping = load_typo_map() if typo_map is None else typo_map
+    if not mapping or not text:
+        return text
+    keys = sorted((k for k in mapping if k), key=len, reverse=True)
+    if not keys:
+        return text
+    pattern = re.compile("|".join(re.escape(k) for k in keys))
+    return pattern.sub(lambda m: mapping[m.group(0)], text)
 
 
 def is_hallucinated_non_cjk(text: str) -> bool:
-    """Reject isolated non-Chinese artifacts (e.g. a person's feet read as 'M', 'I', 'l').
-
-    Since target videos are Chinese (Simplified/Traditional) with occasional numbers
-    and punctuation, short 1-3 char pure-Latin/symbol detections with zero CJK characters
-    are almost always visual hallucinations from background shapes.
-    """
+    """Reject isolated non-Chinese artifacts (e.g. a person's feet read as 'M', 'I', 'l')."""
     cleaned = re.sub(r"\s+", "", text).strip()
     if not cleaned:
         return True
@@ -29,25 +131,55 @@ def is_hallucinated_non_cjk(text: str) -> bool:
         return True
     if _HAS_CJK_RE.search(cleaned):
         return False
-    # Zero Chinese characters: reject short Latin/symbol hallucinations like "M", "Il", "H."
     if len(cleaned) <= 3:
         return True
-    # Pure digits/symbols shorter than 2 chars are also ignored
     if not _HAS_ALNUM_RE.search(cleaned):
         return True
     return False
 
 
+def clean_subtitle_text(text: str, *, apply_typos: bool = True) -> str:
+    """Deterministic OCR punctuation & typo cleanup tuned for Chinese & mixed subtitles."""
+    out_lines: list[str] = []
+    for raw_line in text.splitlines():
+        line = re.sub(r"\s+", " ", raw_line).strip()
+        if not line:
+            continue
+        line = _ELLIPSIS_RE.sub("…", line)
+        line = line.replace("。.", "。").replace(".。", "。")
+        line = re.sub(r"。{2,}", "。", line)
+        line = re.sub(r"，{2,}", "，", line)
+        line = re.sub(r"！{2,}", "！", line)
+        line = re.sub(r"？{2,}", "？", line)
+        line = _TRAILING_CJK_DOT_RE.sub(r"\1", line)
+        if apply_typos:
+            line = strip_inline_watermarks(line)
+            line = apply_typo_map(line)
+        line = line.strip()
+        if line:
+            out_lines.append(line)
+    return "\n".join(out_lines)
+
+
 def normalize_text(text: str) -> str:
-    """Normalize whitespace and line breaks while preserving Chinese/English text."""
-    lines = [re.sub(r"\s+", " ", line).strip() for line in text.splitlines()]
-    lines = [ln for ln in lines if ln]
-    return "\n".join(lines)
+    """Normalize whitespace, line breaks, and Chinese/mixed OCR punctuation."""
+    return clean_subtitle_text(text)
 
 
 def _compare_key(text: str) -> str:
-    """Compact string used for fuzzy comparison across frames."""
-    return re.sub(r"\s+", "", text).lower()
+    """Punctuation- and whitespace-insensitive key for fuzzy comparison across frames."""
+    return _STRIP_COMPARE_PUNCT_RE.sub("", text).lower()
+
+
+def _effective_similarity_threshold(
+    ref_key: str,
+    curr_key: str,
+    config: ExtractionConfig,
+) -> float:
+    """Use 84% for short lines (<6 chars) and 80% for longer lines (>=6 chars)."""
+    if min(len(ref_key), len(curr_key)) >= 6:
+        return min(config.similarity_threshold, config.similarity_threshold_long)
+    return config.similarity_threshold
 
 
 def is_noisy_text(text: str) -> bool:
@@ -77,15 +209,98 @@ def evaluate_segment_flags(
         reasons.append("Suspicious / noisy text")
     if duration_ms < config.min_duration_ms:
         reasons.append(f"Short duration ({duration_ms}ms)")
-    # Deduplicate while preserving order
     return list(dict.fromkeys(reasons))
 
 
 def _pick_best_text(candidates: list[tuple[str, float]]) -> str:
-    """Choose the highest-confidence non-empty text (preferring slightly richer read on tie)."""
+    """Multi-frame majority voting weighted by OCR confidence.
+
+    Aggregates confidence scores across identical readings so two consistent frames
+    beat a single glitched/faded frame with slightly higher individual score.
+    """
     if not candidates:
         return ""
-    return max(candidates, key=lambda item: (round(item[1], 3), len(item[0])))[0]
+    scores: dict[str, float] = defaultdict(float)
+    counts: dict[str, int] = defaultdict(int)
+    for text, conf in candidates:
+        if not text:
+            continue
+        scores[text] += max(0.0, float(conf))
+        counts[text] += 1
+    if not scores:
+        return ""
+    return max(
+        scores.keys(),
+        key=lambda t: (round(scores[t], 3), counts[t], len(t)),
+    )
+
+
+def coalesce_segments(
+    segments: list[SubtitleSegment],
+    config: ExtractionConfig,
+) -> list[SubtitleSegment]:
+    """Merge adjacent/near-adjacent fuzzy-matching segments (bridges brief blank glitches)."""
+    if len(segments) <= 1:
+        return segments
+
+    merged: list[SubtitleSegment] = []
+    for seg in segments:
+        if not merged:
+            merged.append(seg)
+            continue
+        prev = merged[-1]
+        gap = seg.start_ms - prev.end_ms
+        key_a = _compare_key(prev.text)
+        key_b = _compare_key(seg.text)
+        if gap <= config.merge_gap_ms and key_a and key_b:
+            thr = _effective_similarity_threshold(key_a, key_b, config)
+            sim = fuzz.ratio(key_a, key_b)
+            shorter = min(len(key_a), len(key_b))
+            longer = max(len(key_a), len(key_b))
+            # Avoid collapsing distinct short/long lines like '对' -> '对不起'.
+            is_sub = (
+                gap <= 300
+                and shorter >= 2
+                and (shorter / float(longer)) >= 0.65
+                and (key_a in key_b or key_b in key_a)
+            )
+            if sim >= thr or is_sub:
+                keep_new = (
+                    (len(key_b) > len(key_a) and seg.confidence >= prev.confidence - 0.08)
+                    or (len(key_b) == len(key_a) and seg.confidence > prev.confidence)
+                )
+                prev.text = clean_subtitle_text(seg.text if keep_new else prev.text)
+                total_w = max(1, prev.ocr_count + seg.ocr_count)
+                weighted_conf = (
+                    prev.confidence * max(1, prev.ocr_count)
+                    + seg.confidence * max(1, seg.ocr_count)
+                ) / float(total_w)
+                prev.end_ms = max(prev.end_ms, seg.end_ms)
+                prev.confidence = round(weighted_conf, 4)
+                prev.ocr_count = total_w
+                if prev.thumbnail_path is None:
+                    prev.thumbnail_path = seg.thumbnail_path
+                combined_extra = [
+                    r
+                    for r in (*prev.reasons, *seg.reasons)
+                    if "Low confidence" not in r
+                    and "Short duration" not in r
+                    and "Borderline change" not in r
+                ]
+                prev.reasons = evaluate_segment_flags(
+                    text=prev.text,
+                    confidence=prev.confidence,
+                    duration_ms=prev.end_ms - prev.start_ms,
+                    config=config,
+                    extra_reasons=combined_extra,
+                )
+                prev.status = ReviewStatus.NEEDS_REVIEW if prev.reasons else ReviewStatus.APPROVED
+                continue
+        merged.append(seg)
+
+    for idx, s in enumerate(merged, start=1):
+        s.index = idx
+    return merged
 
 
 def merge_detections(
@@ -94,7 +309,12 @@ def merge_detections(
     *,
     last_frame_ms: int | None = None,
 ) -> list[SubtitleSegment]:
-    """Merge consecutive RawDetections into timestamped SubtitleSegments."""
+    """Merge consecutive RawDetections into timestamped SubtitleSegments.
+
+    Applies two-tier confidence filtering:
+    - Hard-drop non-empty junk below `config.hard_drop_confidence` (default 0.40).
+    - Flag middle band `[hard_drop_confidence, confidence_threshold)` as `NEEDS_REVIEW`.
+    """
     if not detections:
         return []
 
@@ -115,10 +335,18 @@ def merge_detections(
         nonlocal active_explicit_end
         if not active_candidates:
             return
-        text = _pick_best_text(active_candidates)
+        text = clean_subtitle_text(_pick_best_text(active_candidates))
         avg_conf = active_conf_sum / max(1, active_count)
         if next_start_ms is not None:
-            end_ms = next_start_ms
+            if (
+                active_explicit_end is not None
+                and active_explicit_end > active_start
+                and next_start_ms - active_explicit_end > sample_step_ms
+            ):
+                # Do not stretch previous line across missed blanks/hard-drops.
+                end_ms = active_explicit_end
+            else:
+                end_ms = next_start_ms
         elif active_explicit_end is not None:
             end_ms = active_explicit_end
         else:
@@ -159,9 +387,18 @@ def merge_detections(
     for det in detections:
         text = normalize_text(det.text)
         if not text:
-            # Blank frame cleanly closes any active subtitle segment
             if active_candidates:
                 flush(next_start_ms=det.timestamp_ms)
+            continue
+
+        # Tier 1: hard-drop very low confidence junk (< 0.40 by default) and close active
+        # line if the junk occurs well past the active subtitle's end.
+        if det.confidence < config.hard_drop_confidence:
+            if (
+                active_candidates
+                and det.timestamp_ms - (active_explicit_end or active_last_ts) > sample_step_ms
+            ):
+                flush(next_start_ms=active_explicit_end or (active_last_ts + sample_step_ms))
             continue
 
         if not active_candidates:
@@ -177,9 +414,10 @@ def merge_detections(
 
         curr_key = _compare_key(text)
         ref_key = _compare_key(_pick_best_text(active_candidates))
-        sim = fuzz.ratio(ref_key, curr_key)
+        sim = fuzz.ratio(ref_key, curr_key) if (ref_key and curr_key) else 0.0
+        eff_thr = _effective_similarity_threshold(ref_key, curr_key, config)
 
-        if sim >= config.similarity_threshold:
+        if sim >= eff_thr:
             active_last_ts = det.timestamp_ms
             if det.end_timestamp_ms is not None:
                 active_explicit_end = det.end_timestamp_ms
@@ -189,8 +427,7 @@ def merge_detections(
             if active_thumb is None and det.thumbnail_path is not None:
                 active_thumb = det.thumbnail_path
         else:
-            # Ambiguous transition? Flag both adjacent segments if similarity is borderline.
-            ambiguous = config.ambiguous_similarity_low <= sim < config.similarity_threshold
+            ambiguous = config.ambiguous_similarity_low <= sim < eff_thr
             if ambiguous:
                 active_extra_reasons.append(f"Borderline change ({sim:.0f}% match with next)")
             flush(next_start_ms=det.timestamp_ms)
@@ -208,4 +445,4 @@ def merge_detections(
     if active_candidates:
         flush(next_start_ms=None)
 
-    return segments
+    return coalesce_segments(segments, config)

@@ -69,6 +69,11 @@ def test_dedupe_overlap_detections_merges_fuzzy_boundary() -> None:
 
 
 def test_find_local_ocr_models_detects_ppocrv5() -> None:
+    import pytest
+    from pathlib import Path
+
+    if not (Path("models/PP-OCRv5_mobile_rec.onnx").exists() and Path("models/ppocrv5_dict.txt").exists()):
+        pytest.skip("Optional gitignored PP-OCRv5 models not present")
     mobile, server, dict_path = find_local_ocr_models()
     assert mobile is not None and mobile.endswith("PP-OCRv5_mobile_rec.onnx")
     assert server is not None and server.endswith("PP-OCRv5_server_rec.onnx")
@@ -128,3 +133,37 @@ def test_pass2_server_verify_upgrades_and_coalesces() -> None:
     assert segs[0].end_ms == 214566
     assert segs[0].status == ReviewStatus.APPROVED
     assert segs[1].text == "既然相遇"
+
+
+def test_build_video_chunks_snaps_to_sampling_grid() -> None:
+    # 425133ms (7m05s) split into 2 chunks at 2.0fps (step_ms=500) must NOT drift +66ms!
+    chunks = build_video_chunks(0, 425_133, 2, overlap_ms=2500, step_ms=500)
+    assert len(chunks) == 2
+    assert chunks[0][0] == 0
+    assert chunks[1][0] % 500 == 0
+
+
+def test_scoped_overlap_dedupe_keeps_distinct_lines_outside_window() -> None:
+    raw = [
+        RawDetection(timestamp_ms=10_000, text="不", confidence=0.95, end_timestamp_ms=10_500),
+        RawDetection(timestamp_ms=10_600, text="不要啊", confidence=0.95, end_timestamp_ms=11_500),
+    ]
+    # Outside overlap window [210_000, 215_000] -> MUST remain 2 separate lines!
+    out = _dedupe_overlap_detections(raw, overlap_windows=[(210_000, 215_000)])
+    assert len(out) == 2
+
+
+def test_safe_queue_put_aborts_on_worker_error() -> None:
+    import queue
+    from hardsub_extractor.pipeline import _safe_queue_put
+
+    q: queue.Queue = queue.Queue(maxsize=1)
+    q.put("full")
+    worker_error = [RuntimeError("boom")]
+    assert _safe_queue_put(q, "next", None, worker_error) is False
+
+
+def test_extraction_config_from_dict_ignores_unknown_keys() -> None:
+    cfg = ExtractionConfig.from_dict({"sample_fps": 1.5, "future_field": 123, "script_mode": "invalid"})
+    assert cfg.sample_fps == 1.5
+    assert cfg.script_mode.value == "auto"
