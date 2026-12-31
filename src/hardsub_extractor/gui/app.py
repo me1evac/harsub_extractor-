@@ -17,8 +17,19 @@ import sys
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtCore import QMimeData, QPoint, QPointF, QRectF, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QDrag,
+    QFont,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QPixmap,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -62,6 +73,7 @@ from ..ocr_engine import (
     diagnose_enhance_decoding_full,
 )
 from ..pipeline import VideoInfo, extract_subtitles, inspect_video, read_frame_at
+from ..postprocess import merge_two_segments
 from .roi_canvas import ROICanvas
 
 _FONT_FAMILY = "Arial"
@@ -661,6 +673,176 @@ class _CornerToast(QFrame):
         self.move(18, max(18, p.height() - self.height() - 48))
 
 
+_SEG_MIME = "application/x-hardsub-segment-row"
+
+
+class _SubtitleTableWidget(QTableWidget):
+    """QTableWidget supporting drag-and-drop row merging (drop source row onto target row)."""
+
+    rowMergeRequested = Signal(int, int)
+
+    def __init__(self, rows: int, cols: int, parent: QWidget | None = None) -> None:
+        super().__init__(rows, cols, parent)
+        self._drag_source_row: int = -1
+        self._drop_target_row: int = -1
+        self._is_dark: bool = True
+
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(False)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.setAutoScroll(True)
+
+    def set_theme(self, is_dark: bool) -> None:
+        self._is_dark = bool(is_dark)
+        self.viewport().update()
+
+    @staticmethod
+    def _parse_source_row(mime: QMimeData | None) -> int | None:
+        if mime is None or not mime.hasFormat(_SEG_MIME):
+            return None
+        try:
+            return int(bytes(mime.data(_SEG_MIME)).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return None
+
+    def _build_drag_pixmap(self, row: int) -> QPixmap:
+        idx_text = self.item(row, 0).text() if self.item(row, 0) else str(row + 1)
+        start_text = self.item(row, 1).text() if self.item(row, 1) else ""
+        sub_text = self.item(row, 5).text() if self.item(row, 5) else ""
+        if len(sub_text) > 22:
+            sub_text = sub_text[:21] + "…"
+        label = f"#{idx_text}  {start_text}  {sub_text}".strip()
+
+        w, h = 290, 30
+        pm = QPixmap(w, h)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        bg = QColor(30, 30, 34, 235) if self._is_dark else QColor(255, 255, 255, 240)
+        border = QColor("#22c55e")
+        fg = QColor("#f4f4f5") if self._is_dark else QColor("#09090b")
+        p.setBrush(bg)
+        p.setPen(QPen(border, 1.5))
+        p.drawRoundedRect(QRectF(1, 1, w - 2, h - 2), 6, 6)
+        p.setPen(fg)
+        p.setFont(QFont(_FONT_FAMILY, _scaled_size(11), QFont.Weight.Bold))
+        p.drawText(QRectF(10, 0, w - 20, h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
+        p.end()
+        return pm
+
+    def startDrag(self, _supportedActions) -> None:
+        sel = self.selectionModel()
+        rows = sel.selectedRows() if sel is not None else []
+        if not rows:
+            return
+        source_row = rows[0].row()
+        if not (0 <= source_row < self.rowCount()):
+            return
+        self._drag_source_row = source_row
+        self._drop_target_row = -1
+        self.viewport().update()
+
+        mime = QMimeData()
+        mime.setData(_SEG_MIME, str(source_row).encode("utf-8"))
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        pm = self._build_drag_pixmap(source_row)
+        drag.setPixmap(pm)
+        drag.setHotSpot(QPoint(18, pm.height() // 2))
+        try:
+            drag.exec(Qt.DropAction.MoveAction)
+        finally:
+            self._drag_source_row = -1
+            self._drop_target_row = -1
+            self.viewport().update()
+
+    def dragEnterEvent(self, event) -> None:
+        if event.source() is self and self._parse_source_row(event.mimeData()) is not None:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:
+        src = self._parse_source_row(event.mimeData())
+        if event.source() is not self or src is None:
+            self._set_drop_target(-1)
+            event.ignore()
+            return
+        target = self.indexAt(event.position().toPoint()).row()
+        if 0 <= target < self.rowCount() and target != src:
+            self._set_drop_target(target)
+            event.acceptProposedAction()
+        else:
+            self._set_drop_target(-1)
+            event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:
+        self._set_drop_target(-1)
+        event.accept()
+
+    def dropEvent(self, event) -> None:
+        src = self._parse_source_row(event.mimeData())
+        target = self.indexAt(event.position().toPoint()).row()
+        self._drag_source_row = -1
+        self._set_drop_target(-1)
+        if (
+            event.source() is self
+            and src is not None
+            and 0 <= src < self.rowCount()
+            and 0 <= target < self.rowCount()
+            and target != src
+        ):
+            event.acceptProposedAction()
+            self.rowMergeRequested.emit(src, target)
+        else:
+            event.ignore()
+
+    def _set_drop_target(self, row: int) -> None:
+        if row != self._drop_target_row:
+            self._drop_target_row = row
+            self.viewport().update()
+
+    def _row_visual_rect(self, row: int) -> QRectF | None:
+        if not (0 <= row < self.rowCount()) or self.columnCount() <= 0:
+            return None
+        left_r = self.visualRect(self.model().index(row, 0))
+        right_r = self.visualRect(self.model().index(row, self.columnCount() - 1))
+        if not left_r.isValid() or not right_r.isValid():
+            return None
+        return QRectF(left_r.united(right_r)).adjusted(2.0, 1.0, -2.0, -1.0)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        target_rect = self._row_visual_rect(self._drop_target_row)
+        source_rect = (
+            self._row_visual_rect(self._drag_source_row)
+            if self._drag_source_row >= 0 and self._drop_target_row >= 0
+            else None
+        )
+        if target_rect is None and source_rect is None:
+            return
+        p = QPainter(self.viewport())
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if source_rect is not None:
+            dash_pen = QPen(QColor(161, 161, 170, 130), 1.2, Qt.PenStyle.DashLine)
+            p.setPen(dash_pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(source_rect, 4, 4)
+        if target_rect is not None:
+            fill = QColor(34, 197, 94, 44) if self._is_dark else QColor(22, 163, 74, 34)
+            border = QColor("#22c55e") if self._is_dark else QColor("#16a34a")
+            p.fillRect(target_rect, fill)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(border, 2.0))
+            p.drawRoundedRect(target_rect, 4, 4)
+        p.end()
+
+
 class _ExtractWorker(QThread):
     progress = Signal(object)
     finished_ok = Signal(object, object)
@@ -741,6 +923,7 @@ class HardSubApp(QMainWindow):
         self._segments: list[SubtitleSegment] = []
         self._row_to_seg_idx: list[int] = []
         self._selected_seg_idx: int | None = None
+        self._merge_undo_stack: list[tuple[list[SubtitleSegment], int | None]] = []
 
         self._worker: _ExtractWorker | None = None
         self._enhance_worker: _EnhanceCheckWorker | None = None
@@ -1390,10 +1573,16 @@ class HardSubApp(QMainWindow):
 
         l_top = QHBoxLayout()
         l_top.setContentsMargins(16, 10, 14, 10)
+        l_title_col = QVBoxLayout()
+        l_title_col.setSpacing(1)
         self._subtitles_title_lbl = QLabel()
         self._subtitles_title_lbl.setObjectName("CardTitle")
-        l_top.addWidget(self._subtitles_title_lbl)
-        l_top.addStretch(1)
+        l_title_col.addWidget(self._subtitles_title_lbl)
+        self._subtitles_hint_lbl = QLabel()
+        self._subtitles_hint_lbl.setObjectName("Muted")
+        self._subtitles_hint_lbl.setStyleSheet("font-size: 11px; font-weight: normal;")
+        l_title_col.addWidget(self._subtitles_hint_lbl)
+        l_top.addLayout(l_title_col, 1)
 
         flt_track = QFrame()
         flt_track.setObjectName("SegTrack")
@@ -1412,10 +1601,7 @@ class HardSubApp(QMainWindow):
 
         # Table header + stacked empty/table
         self._table_stack = QStackedWidget()
-        self._table = QTableWidget(0, 6)
-        self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self._table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._table = _SubtitleTableWidget(0, 6)
         self._table.verticalHeader().setVisible(False)
         self._table.verticalHeader().setDefaultSectionSize(32)
         self._table.setAlternatingRowColors(True)
@@ -1427,6 +1613,10 @@ class HardSubApp(QMainWindow):
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         self._table.itemSelectionChanged.connect(self._on_row_select)
+        self._table.rowMergeRequested.connect(self._on_row_merge_requested)
+        self._undo_shortcut = QShortcut(QKeySequence.StandardKey.Undo, left)
+        self._undo_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._undo_shortcut.activated.connect(self._undo_merge)
 
         # Empty table page
         empty_rev = QWidget()
@@ -1462,10 +1652,15 @@ class HardSubApp(QMainWindow):
         ll.addWidget(_divider())
         l_bot = QHBoxLayout()
         l_bot.setContentsMargins(16, 10, 14, 10)
+        l_bot.setSpacing(8)
         self._counts_lbl = QLabel()
         self._counts_lbl.setObjectName("Muted")
         l_bot.addWidget(self._counts_lbl)
         l_bot.addStretch(1)
+        self._btn_undo_merge = QPushButton()
+        self._btn_undo_merge.clicked.connect(self._undo_merge)
+        self._btn_undo_merge.setVisible(False)
+        l_bot.addWidget(self._btn_undo_merge)
         self._btn_approve_all = QPushButton()
         self._btn_approve_all.clicked.connect(self._approve_all_flagged)
         l_bot.addWidget(self._btn_approve_all)
@@ -1853,6 +2048,7 @@ class HardSubApp(QMainWindow):
             app.setStyleSheet(_build_stylesheet(self._theme))
         p = _THEMES[self._theme]
         self._roi_canvas.set_theme(self._theme == "dark")
+        self._table.set_theme(self._theme == "dark")
         self._style_lang_popup()
 
         # Update segmented appearance buttons inside Settings popover
@@ -1964,6 +2160,8 @@ class HardSubApp(QMainWindow):
         self._act_export_txt.setText(self._t("export_txt"))
         self._act_txt_ts.setText(self._t("txt_timestamps"))
         self._subtitles_title_lbl.setText(self._t("subtitles_title"))
+        self._subtitles_hint_lbl.setText(self._t("subtitles_drag_hint"))
+        self._table.setToolTip(self._t("subtitles_drag_hint"))
         self._filter_all_btn.setText(self._t("filter_all"))
         self._table.setHorizontalHeaderLabels(
             [
@@ -1978,6 +2176,7 @@ class HardSubApp(QMainWindow):
         self._empty_rev_title.setText(self._t("empty_review_title"))
         self._empty_rev_hint.setText(self._t("empty_review_hint"))
         self._btn_go_extract.setText(f"←  {self._t('go_to_extract')}")
+        self._btn_undo_merge.setText(self._t("undo_merge"))
         self._btn_approve_all.setText(self._t("approve_all"))
         self._inspector_title_lbl.setText(self._t("inspector_title"))
         self._empty_ins_title.setText(self._t("empty_inspector_title"))
@@ -2055,6 +2254,7 @@ class HardSubApp(QMainWindow):
         self._segments = []
         self._row_to_seg_idx = []
         self._selected_seg_idx = None
+        self._merge_undo_stack = []
         self._last_done_stats = None
         self._refresh_table()
         dur = _format_duration_short(info.duration_ms)
@@ -2181,6 +2381,32 @@ class HardSubApp(QMainWindow):
         self._footer_left.setText(f"•  {self._t('stopping_status')}")
 
     def _on_progress(self, stats: ExtractionStats) -> None:
+        if stats.stage == "verify" and stats.stage_total > 0:
+            frac = min(1.0, stats.stage_curr / stats.stage_total)
+            self._progress_bar.setValue(int(round(frac * 1000)))
+            self._footer_left.setText(
+                "•  "
+                + self._t(
+                    "verify_status",
+                    curr=stats.stage_curr,
+                    total=stats.stage_total,
+                    calls=stats.pass2_calls,
+                )
+            )
+            return
+        if stats.stage == "refine" and stats.stage_total > 0:
+            frac = min(1.0, stats.stage_curr / stats.stage_total)
+            self._progress_bar.setValue(int(round(frac * 1000)))
+            self._footer_left.setText(
+                "•  "
+                + self._t(
+                    "refine_status",
+                    curr=stats.stage_curr,
+                    total=stats.stage_total,
+                )
+            )
+            return
+
         frac = (
             min(1.0, stats.current_ms / stats.total_duration_ms)
             if stats.total_duration_ms > 0
@@ -2217,6 +2443,7 @@ class HardSubApp(QMainWindow):
             seg.status = _normalize_status(seg.status)
         self._segments = segments
         self._selected_seg_idx = None
+        self._merge_undo_stack = []
         self._last_done_stats = stats
         self._refresh_table()
         self._update_footer_left()
@@ -2301,6 +2528,58 @@ class HardSubApp(QMainWindow):
         else:
             self._inspector_stack.setCurrentIndex(0)
         self._update_approve_buttons()
+        self._update_undo_button()
+
+    def _on_row_merge_requested(self, source_row: int, target_row: int) -> None:
+        if source_row == target_row:
+            return
+        if not (
+            0 <= source_row < len(self._row_to_seg_idx)
+            and 0 <= target_row < len(self._row_to_seg_idx)
+        ):
+            return
+        src_seg_idx = self._row_to_seg_idx[source_row]
+        dst_seg_idx = self._row_to_seg_idx[target_row]
+        if src_seg_idx == dst_seg_idx:
+            return
+
+        snapshot = (
+            [dataclasses.replace(s, reasons=list(s.reasons)) for s in self._segments],
+            self._selected_seg_idx,
+        )
+        self._merge_undo_stack.append(snapshot)
+        if len(self._merge_undo_stack) > 20:
+            self._merge_undo_stack.pop(0)
+
+        updated, merged_idx = merge_two_segments(self._segments, src_seg_idx, dst_seg_idx)
+        self._segments = updated
+        self._finish_segment_list_update(merged_idx)
+
+    def _undo_merge(self) -> None:
+        if not self._merge_undo_stack:
+            return
+        prev_segments, prev_selected = self._merge_undo_stack.pop()
+        self._segments = prev_segments
+        self._finish_segment_list_update(prev_selected)
+
+    def _finish_segment_list_update(self, selected_idx: int | None) -> None:
+        self._selected_seg_idx = (
+            selected_idx
+            if selected_idx is not None and 0 <= selected_idx < len(self._segments)
+            else None
+        )
+        self._refresh_table()
+        if self._selected_seg_idx is not None and self._selected_seg_idx in self._row_to_seg_idx:
+            self._load_segment_into_editor(self._selected_seg_idx)
+        else:
+            self._selected_seg_idx = None
+            self._inspector_stack.setCurrentIndex(0)
+        self._update_footer_left()
+
+    def _update_undo_button(self) -> None:
+        has_undo = bool(self._merge_undo_stack)
+        self._btn_undo_merge.setVisible(has_undo)
+        self._btn_undo_merge.setEnabled(has_undo)
 
     def _on_row_select(self) -> None:
         rows = self._table.selectionModel().selectedRows()
@@ -2549,6 +2828,7 @@ class HardSubApp(QMainWindow):
             s.status = _normalize_status(s.status)
             cleaned.append(s)
         self._selected_seg_idx = None
+        self._merge_undo_stack = []
         self._segments = cleaned
         self._refresh_table()
         self._switch_tab("review")

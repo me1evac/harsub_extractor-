@@ -193,6 +193,9 @@ class ExtractionStats:
     pass2_sec: float = 0.0
     workers_used: int = 1
     chunk_count: int = 1
+    stage: str = ""
+    stage_curr: int = 0
+    stage_total: int = 0
 
     @property
     def skip_rate_pct(self) -> float:

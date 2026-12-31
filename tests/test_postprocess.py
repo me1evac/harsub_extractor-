@@ -191,3 +191,128 @@ def test_watermark_and_orphan_prefix_removal():
         [[[62, 50], [110, 50], [110, 75], [62, 75]], "世界", 0.95],
     ]
     assert assemble_lines(cjk_pair).text == "你好世界"
+
+
+def test_merge_two_segments_keeps_target_text_and_resolves_short_and_borderline_flags():
+    from hardsub_extractor.models import SubtitleSegment
+    from hardsub_extractor.postprocess import merge_two_segments
+
+    segs = [
+        SubtitleSegment(
+            1, 1000, 1200, "你好！", 0.92,
+            ReviewStatus.APPROVED, [], thumbnail_path="thumb_a.jpg", ocr_count=2,
+        ),
+        SubtitleSegment(
+            2, 1250, 1500, "你仔", 0.65,
+            ReviewStatus.NEEDS_REVIEW,
+            ["Low confidence (0.65 < 0.80)", "Short duration (250ms)", "Borderline change (67% match with prev)"],
+            thumbnail_path="thumb_b.jpg", ocr_count=1,
+        ),
+        SubtitleSegment(3, 2000, 3000, "再见", 0.95, ReviewStatus.APPROVED, []),
+    ]
+
+    # Drag duplicate #2 (source_idx=1) onto #1 (target_idx=0): keeps target text & APPROVED status.
+    merged, m_idx = merge_two_segments(segs, source_idx=1, target_idx=0)
+    assert len(merged) == 2
+    assert m_idx == 0
+    assert merged[0].index == 1
+    assert merged[0].start_ms == 1000
+    assert merged[0].end_ms == 1500
+    assert merged[0].text == "你好！"
+    assert merged[0].confidence == 0.92
+    assert merged[0].ocr_count == 3
+    assert merged[0].status == ReviewStatus.APPROVED
+    assert merged[0].reasons == []
+    assert merged[1].index == 2
+
+    # Drag #1 onto #2 when #2 was NEEDS_REVIEW: clears resolved Borderline / Short / Low conf flags.
+    merged_rev, m_idx_rev = merge_two_segments(segs, source_idx=0, target_idx=1)
+    assert len(merged_rev) == 2
+    assert m_idx_rev == 0
+    assert merged_rev[0].start_ms == 1000
+    assert merged_rev[0].end_ms == 1500
+    assert merged_rev[0].text == "你仔"
+    assert merged_rev[0].status == ReviewStatus.APPROVED
+    assert merged_rev[0].reasons == []
+    # Original input list must remain unmodified.
+    assert len(segs) == 3
+
+
+def test_assemble_lines_word_ctc_edge_trim_and_top_clutter_filter():
+    from hardsub_extractor.ocr_engine import assemble_lines
+
+    # Leading extreme junk ('人' at 0.22 < 0.30) gets trimmed when core is strong;
+    # separate top-edge clutter ('红' at y=0..18, 'VV') above real CJK dialogue is dropped.
+    items = [
+        [[[10, 0], [32, 0], [32, 18], [10, 18]], "红", 0.90],
+        [[[400, 1], [435, 1], [435, 16], [400, 16]], "VV", 0.85],
+        [
+            [[200, 35], [400, 35], [400, 75], [200, 75]],
+            "人什么？",
+            0.644,
+            [],
+            ["人", "什", "么", "？"],
+            [0.226, 0.856, 0.990, 0.503],
+        ],
+    ]
+    res = assemble_lines(items, roi_height=87)
+    assert res.text == "什么？"
+    assert res.confidence > 0.75
+
+    # Moderate low edge (0.36..0.42) is NOT deleted (preserves real faded edge chars like '成')
+    # and caps confidence <= 0.78 so Pass 2 / Review catches it instead of falsely auto-approving.
+    mod_items = [
+        [
+            [[100, 30], [500, 30], [500, 75], [100, 75]],
+            "直这素未谋面的癖好不方",
+            0.937,
+            [],
+            ["直", "这", "素", "未", "谋", "面", "的", "癖", "好", "不", "方"],
+            [0.36, 0.99, 1.0, 1.0, 0.98, 0.99, 1.0, 0.96, 1.0, 1.0, 0.42],
+        ]
+    ]
+    mod_res = assemble_lines(mod_items, roi_height=87)
+    assert mod_res.text == "直这素未谋面的癖好不方"
+    assert mod_res.confidence <= 0.78
+
+
+def test_core_palette_edge_trim_and_multiframe_consensus():
+    import numpy as np
+    from hardsub_extractor.ocr_engine import _refine_box_from_word_scores
+    from hardsub_extractor.pipeline import _select_multiframe_consensus
+
+    # Synthetic 80x240 dark background ROI:
+    # '小' box (x=10..50) is bright orange robe (BGR ~ (30, 130, 230));
+    # '什','么' boxes (x=60..140) are white text (BGR ~ (250, 250, 250)).
+    roi = np.full((80, 240, 3), 25, dtype=np.uint8)
+    roi[20:60, 18:42] = (30, 130, 230)
+    roi[20:60, 68:95] = (250, 250, 250)
+    roi[20:60, 108:135] = (250, 250, 250)
+
+    wboxes = [
+        [[10, 20], [50, 20], [50, 60], [10, 60]],
+        [[60, 20], [100, 20], [100, 60], [60, 60]],
+        [[100, 20], [140, 20], [140, 60], [100, 60]],
+        [[140, 20], [170, 20], [170, 60], [140, 60]],
+    ]
+    out_text, _out_score = _refine_box_from_word_scores(
+        "小什么？",
+        0.90,
+        ["小", "什", "么", "？"],
+        [0.85, 0.99, 0.99, 0.80],
+        word_boxes=wboxes,
+        roi_bgr=roi,
+    )
+    assert out_text == "什么？"
+
+    # Multi-frame consensus prefers clean '什么？' over minority edge-leaked '小人什么？'
+    winner = _select_multiframe_consensus(
+        [
+            ("小人什么？", 0.72),
+            ("什么？", 0.92),
+            ("什么？", 0.90),
+        ]
+    )
+    assert winner is not None
+    assert winner[0] == "什么？"
+    assert winner[1] >= 0.90

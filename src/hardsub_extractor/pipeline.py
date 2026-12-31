@@ -32,6 +32,7 @@ from typing import Any
 
 import cv2
 import numpy as np
+from rapidfuzz import fuzz
 
 from .exporters import save_session
 from .models import (
@@ -43,8 +44,11 @@ from .models import (
 )
 from .ocr_engine import RapidOCREngine
 from .postprocess import (
+    _compare_key,
+    _pick_best_text,
     clean_subtitle_text,
     coalesce_segments,
+    evaluate_segment_flags,
     is_hallucinated_non_cjk,
     merge_detections,
 )
@@ -742,6 +746,55 @@ def _run_pass1_ocr(ocr_engine: Any, prep: np.ndarray) -> Any:
         return ocr_engine.recognize(prep)
 
 
+def _select_multiframe_consensus(
+    candidates: list[tuple[str, float]],
+) -> tuple[str, float] | None:
+    """Choose the cleanest consensus text across multiple frames of one segment.
+
+    Prefers a clean core substring when edge-leaked variants (e.g. '小人什么？' vs '什么？')
+    appear only on minority or lower-confidence frames, without dropping real longer lines.
+    """
+    if not candidates:
+        return None
+    by_key: dict[str, list[tuple[str, float]]] = {}
+    for txt, conf in candidates:
+        key = _compare_key(txt)
+        if not key:
+            continue
+        by_key.setdefault(key, []).append((txt, float(conf)))
+    if not by_key:
+        return None
+
+    key_stats = {
+        k: (
+            len(v),
+            max(c for _, c in v),
+            sum(c for _, c in v) / len(v),
+            max(v, key=lambda x: x[1])[0],
+        )
+        for k, v in by_key.items()
+    }
+
+    best_key = _compare_key(_pick_best_text(candidates))
+    if best_key in key_stats:
+        b_votes, b_max, _, _ = key_stats[best_key]
+        for k_a, (a_votes, a_max, _, _) in key_stats.items():
+            if k_a == best_key or len(k_a) < 2:
+                continue
+            diff = len(best_key) - len(k_a)
+            if 1 <= diff <= 4 and (best_key.startswith(k_a) or best_key.endswith(k_a)):
+                if (a_votes >= 2 and a_votes >= b_votes) or (
+                    a_max >= b_max + 0.05 and a_max >= 0.85
+                ):
+                    best_key = k_a
+                    b_votes, b_max = a_votes, a_max
+
+    matched = by_key[best_key]
+    best_txt = max(matched, key=lambda x: x[1])[0]
+    best_conf = round(sum(c for _, c in matched) / len(matched), 4)
+    return best_txt, best_conf
+
+
 def _run_pass2_server_verify(
     segments: list[SubtitleSegment],
     low_conf_rois: dict[int, bytes | np.ndarray],
@@ -751,11 +804,14 @@ def _run_pass2_server_verify(
     *,
     conf_threshold: float | None = None,
     stop_event: threading.Event | None = None,
+    video_path: str | Path | None = None,
+    progress_cb: ProgressCallback | None = None,
 ) -> None:
-    """Pass 2: run PP-OCRv5 server ONLY once per final merged low-confidence segment.
+    """Pass 2: verify uncertain/short segments via PP-OCRv5 server + multi-frame consensus.
 
-    Accepts either JPEG-compressed `bytes` (low RAM for long videos) or raw ndarrays
-    (unit tests / direct callers). Cancellable via `stop_event`.
+    Samples additional interior frames from `video_path` when available so transient
+    character-art edge leaks ('小人什么？') and standalone character glitches are resolved
+    across neighboring frames cleanly. Reports live progress via `progress_cb`.
     """
     acc = (getattr(config, "accuracy_mode", "balanced") or "balanced").strip().lower()
     if acc == "fast":
@@ -765,45 +821,170 @@ def _run_pass2_server_verify(
     short_len = 3 if acc == "accurate" else 2
     short_thr = 0.98 if acc == "accurate" else 0.92
 
-    if not low_conf_rois or not hasattr(ocr_engine, "verify_with_server"):
-        return
+    has_fb_attr = hasattr(ocr_engine, "verify_with_server")
     has_fb = getattr(ocr_engine, "has_server_fallback", None)
-    if callable(has_fb) and not has_fb():
+    use_server = bool(has_fb_attr and (not callable(has_fb) or has_fb()))
+    if not use_server and video_path is None:
+        return
+    if not low_conf_rois and video_path is None:
+        return
+
+    targets: list[int] = []
+    for i, seg in enumerate(segments):
+        stripped = _strip_edge_punct(seg.text)
+        needs_verify = (
+            seg.confidence < conf_threshold
+            or (len(stripped) <= short_len and seg.confidence < short_thr)
+            or (seg.ocr_count <= 2 and seg.duration_ms <= 1200 and seg.confidence < 0.90)
+        )
+        if needs_verify:
+            targets.append(i)
+    if not targets:
         return
 
     t0 = time.monotonic()
     calls = 0
-    for seg in segments:
-        if stop_event is not None and stop_event.is_set():
-            break
-        stripped = _strip_edge_punct(seg.text)
-        needs_verify = seg.confidence < conf_threshold or (
-            len(stripped) <= short_len and seg.confidence < short_thr
-        )
-        if not needs_verify:
-            continue
-        candidate_ts = [
-            ts for ts in low_conf_rois if seg.start_ms - 600 <= ts <= seg.end_ms + 600
-        ]
-        if not candidate_ts:
-            continue
-        best_ts = min(candidate_ts, key=lambda ts: abs(ts - seg.start_ms))
-        cached = low_conf_rois.get(best_ts)
-        if cached is None:
-            continue
-        prep = _decode_jpeg_bytes(cached) if isinstance(cached, (bytes, bytearray)) else cached
-        if prep is None:
-            continue
-        srv_res = ocr_engine.verify_with_server(prep)
+    cap: cv2.VideoCapture | None = None
+    if video_path is not None:
+        c = cv2.VideoCapture(str(video_path))
+        if c.isOpened():
+            cap = c
+        else:
+            c.release()
+
+    def _run_ocr(img_bgr: np.ndarray):
+        nonlocal calls
         calls += 1
-        if srv_res is not None and srv_res.text and not is_hallucinated_non_cjk(srv_res.text):
-            if srv_res.confidence >= max(0.35, seg.confidence - 0.15):
-                seg.text = clean_subtitle_text(srv_res.text)
-                seg.confidence = srv_res.confidence
-                if seg.confidence >= config.confidence_threshold and seg.reasons:
-                    seg.reasons = [r for r in seg.reasons if "Low confidence" not in r]
-                    if not seg.reasons:
-                        seg.status = ReviewStatus.APPROVED
+        if use_server:
+            res = ocr_engine.verify_with_server(img_bgr)
+        else:
+            res = ocr_engine.recognize(img_bgr, allow_fallback=False)
+        return res
+
+    drop_indices: set[int] = set()
+    total_targets = len(targets)
+    try:
+        for step_idx, seg_idx in enumerate(targets, start=1):
+            if stop_event is not None and stop_event.is_set():
+                break
+            seg = segments[seg_idx]
+            stats.stage = "verify"
+            stats.stage_curr = step_idx
+            stats.stage_total = total_targets
+            stats.pass2_calls = calls
+            if progress_cb is not None:
+                progress_cb(stats)
+
+            all_candidates: list[tuple[str, float]] = []
+            # 1) Cached frame from Pass 1 if available.
+            candidate_ts = [
+                ts for ts in low_conf_rois if seg.start_ms - 600 <= ts <= seg.end_ms + 600
+            ]
+            if candidate_ts:
+                best_ts = min(candidate_ts, key=lambda ts: abs(ts - seg.start_ms))
+                cached = low_conf_rois.get(best_ts)
+                if cached is not None:
+                    prep = (
+                        _decode_jpeg_bytes(cached)
+                        if isinstance(cached, (bytes, bytearray))
+                        else cached
+                    )
+                    if prep is not None:
+                        res = _run_ocr(prep)
+                        if res is not None and res.text and not is_hallucinated_non_cjk(res.text):
+                            all_candidates.append((clean_subtitle_text(res.text), res.confidence))
+
+            # 2) Multi-frame interior sampling from video when available (defeats 1-frame leg leaks & glitches).
+            video_readings: list[tuple[str, float]] = []
+            empty_video_frames = 0
+            video_sample_times: list[int] = []
+            if cap is not None:
+                dur = max(0, seg.end_ms - seg.start_ms)
+                if dur >= 120:
+                    raw_times = [
+                        seg.start_ms + int(round(dur * 0.20)),
+                        seg.start_ms + int(round(dur * 0.50)),
+                        seg.start_ms + int(round(dur * 0.80)),
+                    ]
+                else:
+                    raw_times = [seg.start_ms + dur // 2]
+                video_sample_times = list(dict.fromkeys(max(0, int(t)) for t in raw_times))
+                for ts_ms in video_sample_times:
+                    if stop_event is not None and stop_event.is_set():
+                        break
+                    cap.set(cv2.CAP_PROP_POS_MSEC, ts_ms)
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        continue
+                    roi_raw = crop_roi(frame, config.roi)
+                    prep_v = preprocess_for_ocr(
+                        roi_raw,
+                        target_height=config.target_roi_height,
+                        enhance_contrast=config.enhance_contrast,
+                        binarize=config.binarize,
+                    )
+                    res_v = _run_ocr(prep_v)
+                    if res_v is not None and res_v.text and not is_hallucinated_non_cjk(res_v.text):
+                        cleaned_v = clean_subtitle_text(res_v.text)
+                        if cleaned_v:
+                            video_readings.append((cleaned_v, res_v.confidence))
+                            all_candidates.append((cleaned_v, res_v.confidence))
+                            continue
+                    empty_video_frames += 1
+
+            # Reject clear standalone character-art hallucinations that vanish or scramble inside the segment.
+            if len(video_sample_times) >= 3:
+                if empty_video_frames == len(video_sample_times):
+                    drop_indices.add(seg_idx)
+                    continue
+                if (
+                    empty_video_frames >= len(video_sample_times) - 1
+                    and len(video_readings) == 1
+                    and video_readings[0][1] < 0.78
+                    and len(_strip_edge_punct(video_readings[0][0])) <= 2
+                ):
+                    drop_indices.add(seg_idx)
+                    continue
+                if len(video_readings) >= 2 and all(
+                    len(_strip_edge_punct(t)) <= 2 for t, _ in video_readings
+                ):
+                    sims = [
+                        fuzz.ratio(_compare_key(video_readings[a][0]), _compare_key(video_readings[b][0]))
+                        for a in range(len(video_readings))
+                        for b in range(a + 1, len(video_readings))
+                    ]
+                    if sims and max(sims) < 45.0:
+                        drop_indices.add(seg_idx)
+                        continue
+
+            winner = _select_multiframe_consensus(all_candidates)
+            if winner is not None:
+                win_text, win_conf = winner
+                if win_conf >= max(0.35, seg.confidence - 0.15):
+                    seg.text = clean_subtitle_text(win_text)
+                    seg.confidence = win_conf
+                    extra = [
+                        r
+                        for r in seg.reasons
+                        if "Low confidence" not in r
+                        and "Short duration" not in r
+                    ]
+                    seg.reasons = evaluate_segment_flags(
+                        text=seg.text,
+                        confidence=seg.confidence,
+                        duration_ms=seg.duration_ms,
+                        config=config,
+                        extra_reasons=extra,
+                    )
+                    seg.status = (
+                        ReviewStatus.NEEDS_REVIEW if seg.reasons else ReviewStatus.APPROVED
+                    )
+    finally:
+        if cap is not None:
+            cap.release()
+
+    if drop_indices:
+        segments[:] = [s for idx, s in enumerate(segments) if idx not in drop_indices]
     if len(segments) > 1:
         segments[:] = coalesce_segments(segments, config)
     stats.pass2_calls = calls
@@ -819,6 +1000,7 @@ def _refine_segment_boundaries(
     *,
     max_steps: int = 5,
     stop_event: threading.Event | None = None,
+    progress_cb: ProgressCallback | None = None,
 ) -> None:
     """Post-OCR boundary refinement (runs on idle CPU, cancellable via `stop_event`)."""
     if not segments or not config.refine_timestamps:
@@ -846,9 +1028,15 @@ def _refine_segment_boundaries(
 
     try:
         prev_end_ms = 0
+        total_segs = len(segments)
         for idx, seg in enumerate(segments):
             if stop_event is not None and stop_event.is_set():
                 break
+            if progress_cb is not None and (idx == 0 or (idx + 1) % 10 == 0 or idx + 1 == total_segs):
+                stats.stage = "refine"
+                stats.stage_curr = idx + 1
+                stats.stage_total = total_segs
+                progress_cb(stats)
             next_start_ms = segments[idx + 1].start_ms if idx + 1 < len(segments) else None
             # 1. Start boundary: search backward [max(prev_end, start - step), start] for appearance.
             f_hi = _ms_to_frame(seg.start_ms)
@@ -1320,14 +1508,29 @@ def extract_subtitles(
         last_frame_ms=end_ms if end_ms > 0 else None,
     )
     _run_pass2_server_verify(
-        segments, low_conf_rois, ocr_engine, config, stats, stop_event=stop_event
+        segments,
+        low_conf_rois,
+        ocr_engine,
+        config,
+        stats,
+        stop_event=stop_event,
+        video_path=path_str,
+        progress_cb=progress_cb,
     )
     low_conf_rois.clear()
     # Run post-OCR boundary refinement on idle CPU (zero contention with OCR workers!).
     if config.optimize_mode:
         _refine_segment_boundaries(
-            path_str, segments, info, config, stats, max_steps=5, stop_event=stop_event
+            path_str,
+            segments,
+            info,
+            config,
+            stats,
+            max_steps=5,
+            stop_event=stop_event,
+            progress_cb=progress_cb,
         )
+    stats.stage = ""
     stats.segments_found = len(segments)
     stats.flagged_count = sum(1 for s in segments if s.needs_review)
     stats.elapsed_sec = time.monotonic() - t0
@@ -1624,13 +1827,28 @@ def _extract_subtitles_chunked(
         last_frame_ms=chunks[-1][1] if chunks else None,
     )
     _run_pass2_server_verify(
-        segments, low_conf_rois, ocr_engine, config, stats, stop_event=stop_event
+        segments,
+        low_conf_rois,
+        ocr_engine,
+        config,
+        stats,
+        stop_event=stop_event,
+        video_path=path_str,
+        progress_cb=progress_cb,
     )
     low_conf_rois.clear()
     # Run post-OCR boundary refinement on idle CPU (zero contention with OCR workers!).
     _refine_segment_boundaries(
-        path_str, segments, info, config, stats, max_steps=5, stop_event=stop_event
+        path_str,
+        segments,
+        info,
+        config,
+        stats,
+        max_steps=5,
+        stop_event=stop_event,
+        progress_cb=progress_cb,
     )
+    stats.stage = ""
     stats.segments_found = len(segments)
     stats.flagged_count = sum(1 for s in segments if s.needs_review)
     stats.elapsed_sec = time.monotonic() - t0

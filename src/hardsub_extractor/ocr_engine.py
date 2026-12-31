@@ -93,7 +93,192 @@ def _box_left_x(box: Any) -> float:
     return min(float(pt[0]) for pt in box)
 
 
-def assemble_lines(raw_items: list[Any]) -> OCRResult:
+_EDGE_PUNCT = set("？?！!。，,.、；：…～~·\"'()（）[]【】")
+
+
+def _box_top_y(box: Any) -> float:
+    return min(float(pt[1]) for pt in box)
+
+
+def _core_palette_edge_ratios(
+    roi_bgr: np.ndarray,
+    chars: list[str],
+    word_boxes: list[Any],
+) -> list[float] | None:
+    """Measure how well each character patch matches the line's interior foreground Lab color.
+
+    Adapts per line so any subtitle color (white, yellow, cyan, etc.) works without
+    hardcoded color assumptions, exposing non-subtitle clothing edges (e.g. orange robes).
+    """
+    if roi_bgr is None or roi_bgr.size == 0 or len(word_boxes) != len(chars):
+        return None
+    non_punct_idx = [i for i, c in enumerate(chars) if c not in _EDGE_PUNCT]
+    if len(non_punct_idx) < 3:
+        return None
+    try:
+        import cv2
+
+        h, w = roi_bgr.shape[:2]
+        lab = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        all_xs = [int(pt[0]) for wb in word_boxes for pt in wb]
+        all_ys = [int(pt[1]) for wb in word_boxes for pt in wb]
+        if not all_xs or not all_ys:
+            return None
+        bx1, bx2 = max(0, min(all_xs)), min(w, max(all_xs))
+        by1, by2 = max(0, min(all_ys)), min(h, max(all_ys))
+        if bx2 <= bx1 or by2 <= by1:
+            return None
+
+        border_pts = []
+        if by1 > 1:
+            border_pts.append(lab[max(0, by1 - 2) : by1, bx1:bx2].reshape(-1, 3))
+        if by2 < h - 1:
+            border_pts.append(lab[by2 : min(h, by2 + 2), bx1:bx2].reshape(-1, 3))
+        bg_med = (
+            np.median(np.vstack(border_pts), axis=0)
+            if border_pts
+            else np.median(lab[by1:by2, bx1:bx2].reshape(-1, 3), axis=0)
+        )
+
+        core_pts = []
+        for idx in non_punct_idx[1:-1]:
+            wb = word_boxes[idx]
+            xs = [int(p[0]) for p in wb]
+            ys = [int(p[1]) for p in wb]
+            px1, px2 = max(0, min(xs)), min(w, max(xs))
+            py1, py2 = max(0, min(ys)), min(h, max(ys))
+            if px2 <= px1 or py2 <= py1:
+                continue
+            p = lab[py1:py2, px1:px2].reshape(-1, 3)
+            d_bg = np.linalg.norm(p - bg_med, axis=1)
+            thr = max(25.0, float(np.percentile(d_bg, 78)))
+            sel = p[d_bg >= thr]
+            if len(sel) > 0:
+                core_pts.append(sel)
+        if not core_pts:
+            return None
+        stacked = np.vstack(core_pts)
+        if len(stacked) < 10:
+            return None
+        fg_med = np.median(stacked, axis=0)
+
+        ratios = [1.0] * len(chars)
+        for i in non_punct_idx:
+            wb = word_boxes[i]
+            xs = [int(p[0]) for p in wb]
+            ys = [int(p[1]) for p in wb]
+            px1, px2 = max(0, min(xs)), min(w, max(xs))
+            py1, py2 = max(0, min(ys)), min(h, max(ys))
+            if px2 <= px1 or py2 <= py1:
+                ratios[i] = 0.0
+                continue
+            p = lab[py1:py2, px1:px2].reshape(-1, 3)
+            d_fg = np.linalg.norm(p - fg_med, axis=1)
+            ratios[i] = float(np.mean(d_fg <= 45.0))
+        return ratios
+    except Exception:
+        return None
+
+
+def _refine_box_from_word_scores(
+    text: str,
+    score: float,
+    chars: list[str] | None,
+    char_scores: list[float] | None,
+    *,
+    word_boxes: list[Any] | None = None,
+    roi_bgr: np.ndarray | None = None,
+) -> tuple[str, float]:
+    """Use per-character CTC scores & core-palette match to trim character-art edge leaks."""
+    if not chars or not char_scores or len(chars) != len(char_scores) or len(chars) < 2:
+        return text, score
+
+    c_list = [str(c) for c in chars]
+    s_list = [float(s) for s in char_scores]
+    cjk_count = sum(1 for ch in c_list if "\u4e00" <= ch <= "\u9fff")
+    non_punct_idx = [i for i, ch in enumerate(c_list) if ch not in _EDGE_PUNCT]
+
+    palette_ratios = (
+        _core_palette_edge_ratios(roi_bgr, c_list, word_boxes)
+        if (roi_bgr is not None and word_boxes is not None)
+        else None
+    )
+    core_palette_med = 0.0
+    if palette_ratios is not None and len(non_punct_idx) >= 3:
+        core_r = [palette_ratios[i] for i in non_punct_idx[1:-1]]
+        core_palette_med = float(np.median(core_r)) if core_r else 0.0
+
+    trimmed = False
+    if cjk_count >= 2 and len(non_punct_idx) >= 3:
+        core_scores = [s_list[i] for i in non_punct_idx[1:-1]]
+        core_mean = sum(core_scores) / max(1, len(core_scores))
+        # Trim up to 2 extreme low-confidence (<0.30) or color-mismatched (<0.04) start chars.
+        trim_steps = 0
+        while (
+            trim_steps < 2
+            and len(c_list) >= 3
+            and c_list[0] not in _EDGE_PUNCT
+            and sum(1 for ch in c_list[1:] if "\u4e00" <= ch <= "\u9fff") >= 2
+            and (
+                (core_mean >= 0.75 and s_list[0] < 0.30)
+                or (
+                    palette_ratios is not None
+                    and core_palette_med >= 0.12
+                    and palette_ratios[0] < 0.04
+                )
+            )
+        ):
+            c_list.pop(0)
+            s_list.pop(0)
+            if palette_ratios is not None:
+                palette_ratios.pop(0)
+            trimmed = True
+            trim_steps += 1
+
+        # Same check for a spurious trailing non-punctuation character before any punctuation.
+        last_np = max(
+            (i for i, ch in enumerate(c_list) if ch not in _EDGE_PUNCT),
+            default=-1,
+        )
+        if (
+            last_np >= 2
+            and sum(1 for ch in c_list[:last_np] if "\u4e00" <= ch <= "\u9fff") >= 2
+            and (
+                (core_mean >= 0.75 and s_list[last_np] < 0.30)
+                or (
+                    palette_ratios is not None
+                    and core_palette_med >= 0.12
+                    and palette_ratios[last_np] < 0.04
+                )
+            )
+        ):
+            c_list.pop(last_np)
+            s_list.pop(last_np)
+            if palette_ratios is not None:
+                palette_ratios.pop(last_np)
+            trimmed = True
+
+    out_text = "".join(c_list).strip() if trimmed else text
+    out_score = (sum(s_list) / max(1, len(s_list))) if trimmed else score
+
+    # Cap score if an edge character is suspicious so Pass 2 / Review audits it.
+    rem_np = [s_list[i] for i, ch in enumerate(c_list) if ch not in _EDGE_PUNCT]
+    if len(rem_np) >= 2:
+        min_edge = min(rem_np[0], rem_np[-1])
+        if min_edge < 0.48:
+            out_score = min(out_score, round(min(0.78, min_edge + 0.32), 4))
+        elif min_edge < 0.60:
+            out_score = min(out_score, 0.84)
+
+    return out_text, out_score
+
+
+def assemble_lines(
+    raw_items: list[Any],
+    *,
+    roi_height: int | None = None,
+    roi_bgr: np.ndarray | None = None,
+) -> OCRResult:
     """Sort RapidOCR boxes top-to-bottom, left-to-right and join into subtitle text.
 
     Handles both single-line and two-line hard subtitles cleanly.
@@ -101,9 +286,9 @@ def assemble_lines(raw_items: list[Any]) -> OCRResult:
     if not raw_items:
         return OCRResult(text="", confidence=0.0)
 
-    from .postprocess import is_watermark_text
+    from .postprocess import is_hallucinated_non_cjk, is_watermark_text
 
-    parsed: list[tuple[float, float, float, str, float]] = []
+    parsed: list[tuple[float, float, float, float, str, float]] = []
     for item in raw_items:
         if not item or len(item) < 3:
             continue
@@ -113,48 +298,62 @@ def assemble_lines(raw_items: list[Any]) -> OCRResult:
         # Drop boilerplate copyright watermark boxes before line assembly.
         if is_watermark_text(text):
             continue
+        if len(item) >= 6:
+            text, score = _refine_box_from_word_scores(
+                text,
+                score,
+                item[4],
+                item[5],
+                word_boxes=item[3],
+                roi_bgr=roi_bgr,
+            )
+            if not text:
+                continue
         ys = [float(pt[1]) for pt in box]
         height = max(1.0, max(ys) - min(ys))
-        parsed.append((_box_center_y(box), _box_left_x(box), height, text, score))
+        parsed.append(
+            (_box_center_y(box), _box_left_x(box), _box_top_y(box), height, text, score)
+        )
 
     if not parsed:
         return OCRResult(text="", confidence=0.0)
 
     parsed.sort(key=lambda t: t[0])
 
-    lines: list[list[tuple[float, float, float, str, float]]] = []
+    lines: list[list[tuple[float, float, float, float, str, float]]] = []
     for entry in parsed:
-        cy, _, height, _, _ = entry
+        cy, _, _, height, _, _ = entry
         if not lines:
             lines.append([entry])
             continue
         prev_cy = lines[-1][0][0]
-        prev_h = lines[-1][0][2]
+        prev_h = lines[-1][0][3]
         if abs(cy - prev_cy) <= max(height, prev_h) * 0.55:
             lines[-1].append(entry)
         else:
             lines.append([entry])
 
-    joined_lines: list[str] = []
-    weighted_sum = 0.0
-    total_chars = 0
+    assembled: list[tuple[str, float, float, float]] = []  # (text, min_top_y, weight_sum, char_len)
     for line in lines:
         line.sort(key=lambda t: t[1])
-        # Drop tiny isolated single-letter ASCII orphan boxes (e.g. 'a' beside CJK dialogue).
+        # Drop isolated non-CJK noise boxes (e.g. 'a', 'VV') when CJK boxes exist on the frame.
         if len(line) > 1:
-            has_cjk_box = any(any("\u4e00" <= ch <= "\u9fff" for ch in t[3]) for t in line)
+            has_cjk_box = any(any("\u4e00" <= ch <= "\u9fff" for ch in t[4]) for t in line)
             if has_cjk_box:
                 line = [
                     t
                     for t in line
-                    if not (len(t[3].strip()) == 1 and t[3].strip().isascii() and t[3].strip().isalpha())
+                    if not is_hallucinated_non_cjk(t[4])
                 ]
         if not line:
             continue
         # Join adjacent boxes cleanly: no forced space between CJK characters.
         parts: list[str] = []
+        w_sum = 0.0
+        c_len = 0
+        min_top_y = min(t[2] for t in line)
         for idx, t in enumerate(line):
-            seg = t[3]
+            seg = t[4]
             if idx > 0 and parts:
                 prev_ch = parts[-1][-1]
                 cur_ch = seg[0]
@@ -162,14 +361,36 @@ def assemble_lines(raw_items: list[Any]) -> OCRResult:
                     parts.append(" ")
             parts.append(seg)
             w = max(1, len(seg))
-            weighted_sum += t[4] * w
-            total_chars += w
+            w_sum += t[5] * w
+            c_len += w
         line_text = "".join(parts).strip()
         if line_text:
-            joined_lines.append(line_text)
+            assembled.append((line_text, min_top_y, w_sum, c_len))
 
-    if not joined_lines:
+    if not assembled:
         return OCRResult(text="", confidence=0.0)
+
+    # When multiple vertical lines exist and at least one is real CJK dialogue (>=2 chars),
+    # drop standalone hallucinated ASCII lines ('VV', 'A') and single-char top-edge clutter ('红').
+    if len(assembled) > 1:
+        has_cjk_main = any(
+            sum(1 for ch in lt if "\u4e00" <= ch <= "\u9fff") >= 2
+            for lt, _, _, _ in assembled
+        )
+        if has_cjk_main:
+            top_thresh = max(6.0, float(roi_height or 80) * 0.09)
+            filtered = [
+                row
+                for i, row in enumerate(assembled)
+                if not is_hallucinated_non_cjk(row[0])
+                and not (i == 0 and len(row[0]) <= 1 and row[1] <= top_thresh)
+            ]
+            if filtered:
+                assembled = filtered
+
+    joined_lines = [row[0] for row in assembled]
+    weighted_sum = sum(row[2] for row in assembled)
+    total_chars = sum(row[3] for row in assembled)
 
     return OCRResult(
         text="\n".join(joined_lines),
@@ -694,6 +915,25 @@ class RapidOCREngine:
         rec_path, dict_path = self._resolve_fallback_paths()
         return bool(rec_path and dict_path)
 
+    @staticmethod
+    def _call_engine(engine: Any, image_bgr: np.ndarray) -> OCRResult:
+        try:
+            items, _ = engine(image_bgr, use_cls=False, return_word_box=True)
+        except TypeError:
+            items, _ = engine(image_bgr, use_cls=False)
+        roi_h = image_bgr.shape[0] if image_bgr is not None and image_bgr.size > 0 else None
+        res = assemble_lines(items or [], roi_height=roi_h, roi_bgr=image_bgr)
+        if not res.text and image_bgr.size > 0:
+            import cv2
+
+            padded = cv2.copyMakeBorder(image_bgr, 12, 12, 12, 12, cv2.BORDER_REPLICATE)
+            try:
+                pad_items, _ = engine(padded, use_cls=False, return_word_box=True)
+            except TypeError:
+                pad_items, _ = engine(padded, use_cls=False)
+            res = assemble_lines(pad_items or [], roi_height=padded.shape[0], roi_bgr=padded)
+        return res
+
     def verify_with_server(self, image_bgr: np.ndarray) -> OCRResult | None:
         """Run the high-accuracy PP-OCRv5 server model on a single hard crop (Pass 2)."""
         rec_path, _dict_path = self._resolve_fallback_paths()
@@ -703,14 +943,7 @@ class RapidOCREngine:
         fb = self._ensure_fallback_loaded()
         if fb is None:
             return None
-        fb_items, _ = fb(image_bgr, use_cls=False)
-        fb_res = assemble_lines(fb_items or [])
-        if not fb_res.text and image_bgr.size > 0:
-            import cv2
-
-            padded = cv2.copyMakeBorder(image_bgr, 12, 12, 12, 12, cv2.BORDER_REPLICATE)
-            fb_pad, _ = fb(padded, use_cls=False)
-            fb_res = assemble_lines(fb_pad or [])
+        fb_res = self._call_engine(fb, image_bgr)
         if fb_res.text and self._converter is not None:
             fb_res = OCRResult(
                 text=self._converter.convert(fb_res.text),
@@ -733,18 +966,7 @@ class RapidOCREngine:
         once per low-confidence merged segment in Pass 2.
         """
         self._ensure_loaded()
-        raw_items, _elapse = self._engine(image_bgr, use_cls=False)
-        result = assemble_lines(raw_items or [])
-
-        # Tight vertical crops can miss glyphs touching y=0/H; retry once with replicate padding.
-        if not result.text and image_bgr.size > 0:
-            import cv2
-
-            padded = cv2.copyMakeBorder(image_bgr, 12, 12, 12, 12, cv2.BORDER_REPLICATE)
-            raw_pad, _ = self._engine(padded, use_cls=False)
-            pad_res = assemble_lines(raw_pad or [])
-            if pad_res.text:
-                result = pad_res
+        result = self._call_engine(self._engine, image_bgr)
 
         # Two-stage cascade (inline only when caller asks for it directly).
         if (
@@ -754,8 +976,7 @@ class RapidOCREngine:
         ):
             fb = self._ensure_fallback_loaded()
             if fb is not None:
-                fb_items, _ = fb(image_bgr, use_cls=False)
-                fb_res = assemble_lines(fb_items or [])
+                fb_res = self._call_engine(fb, image_bgr)
                 if fb_res.text and (
                     not result.text
                     or fb_res.confidence >= max(0.35, result.confidence - 0.15)

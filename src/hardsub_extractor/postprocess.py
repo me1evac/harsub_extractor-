@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 import sys
@@ -446,3 +447,80 @@ def merge_detections(
         flush(next_start_ms=None)
 
     return coalesce_segments(segments, config)
+
+
+def merge_two_segments(
+    segments: list[SubtitleSegment],
+    source_idx: int,
+    target_idx: int,
+    *,
+    min_duration_ms: int = 350,
+    confidence_threshold: float = 0.80,
+) -> tuple[list[SubtitleSegment], int]:
+    """Manually merge `source_idx` onto `target_idx` (drag-and-drop duplicate merge).
+
+    Keeps the target segment's text (falling back to source if target text is empty),
+    expands timestamps to span both segments, removes `source_idx`, sorts
+    chronologically, re-numbers 1..N, and returns `(updated_segments, merged_idx)`.
+    """
+    n = len(segments)
+    if source_idx == target_idx:
+        raise ValueError("source_idx and target_idx must differ")
+    if not (0 <= source_idx < n) or not (0 <= target_idx < n):
+        raise IndexError(f"Segment index out of range: source={source_idx}, target={target_idx}, len={n}")
+
+    src = segments[source_idx]
+    dst = segments[target_idx]
+
+    start_ms = min(dst.start_ms, src.start_ms)
+    end_ms = max(dst.end_ms, src.end_ms)
+    duration_ms = max(0, end_ms - start_ms)
+
+    kept_text = dst.text.strip() or src.text.strip()
+    merged_conf = round(max(dst.confidence, src.confidence), 4)
+    merged_count = max(1, dst.ocr_count) + max(1, src.ocr_count)
+    thumb = dst.thumbnail_path or src.thumbnail_path
+
+    if dst.status == ReviewStatus.APPROVED:
+        merged_reasons: list[str] = []
+        merged_status = ReviewStatus.APPROVED
+    else:
+        merged_reasons = [
+            r
+            for r in dst.reasons
+            if "Borderline change" not in r
+            and not (duration_ms >= min_duration_ms and "Short duration" in r)
+            and not (merged_conf >= confidence_threshold and "Low confidence" in r)
+        ]
+        merged_status = (
+            ReviewStatus.NEEDS_REVIEW if merged_reasons else ReviewStatus.APPROVED
+        )
+
+    merged_seg = dataclasses.replace(
+        dst,
+        start_ms=start_ms,
+        end_ms=end_ms,
+        text=kept_text,
+        confidence=merged_conf,
+        status=merged_status,
+        reasons=merged_reasons,
+        thumbnail_path=thumb,
+        ocr_count=merged_count,
+    )
+
+    updated: list[SubtitleSegment] = []
+    for idx, seg in enumerate(segments):
+        if idx == source_idx:
+            continue
+        if idx == target_idx:
+            updated.append(merged_seg)
+        else:
+            updated.append(dataclasses.replace(seg, reasons=list(seg.reasons)))
+
+    updated.sort(key=lambda s: (s.start_ms, s.end_ms))
+    merged_idx = -1
+    for i, seg in enumerate(updated):
+        seg.index = i + 1
+        if seg is merged_seg:
+            merged_idx = i
+    return updated, merged_idx
