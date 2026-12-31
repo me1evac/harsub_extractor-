@@ -1,6 +1,12 @@
 """Tests for Optimize Mode worker selection, smart chunking, and config compatibility."""
 
-from hardsub_extractor.models import ExtractionConfig, ExtractionStats, RawDetection, ReviewStatus, SubtitleSegment
+from hardsub_extractor.models import (
+    ExtractionConfig,
+    ExtractionStats,
+    RawDetection,
+    ReviewStatus,
+    SubtitleSegment,
+)
 from hardsub_extractor.ocr_engine import OCRResult, find_local_ocr_models
 from hardsub_extractor.pipeline import (
     CHUNK_OVERLAP_MS,
@@ -69,8 +75,9 @@ def test_dedupe_overlap_detections_merges_fuzzy_boundary() -> None:
 
 
 def test_find_local_ocr_models_detects_ppocrv5() -> None:
-    import pytest
     from pathlib import Path
+
+    import pytest
 
     if not (Path("models/PP-OCRv5_mobile_rec.onnx").exists() and Path("models/ppocrv5_dict.txt").exists()):
         pytest.skip("Optional gitignored PP-OCRv5 models not present")
@@ -155,6 +162,7 @@ def test_scoped_overlap_dedupe_keeps_distinct_lines_outside_window() -> None:
 
 def test_safe_queue_put_aborts_on_worker_error() -> None:
     import queue
+
     from hardsub_extractor.pipeline import _safe_queue_put
 
     q: queue.Queue = queue.Queue(maxsize=1)

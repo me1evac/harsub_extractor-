@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable
 
-from .models import ExtractionConfig, ReviewStatus, SubtitleSegment
+from .models import ExtractionConfig, ReviewStatus, SrtExportMode, SubtitleSegment
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
@@ -53,15 +53,47 @@ def _visible_segments(segments: Iterable[SubtitleSegment]) -> list[SubtitleSegme
     return [seg for seg in segments if seg.status != ReviewStatus.IGNORED and seg.text.strip()]
 
 
-def export_srt(segments: Iterable[SubtitleSegment], output_path: str | Path) -> Path:
+def _format_segment_text(
+    seg: SubtitleSegment,
+    mode: SrtExportMode,
+    *,
+    fallback_to_original: bool = True,
+) -> str:
+    zh = seg.text.strip()
+    vi = seg.translated_text.strip()
+    if mode == SrtExportMode.ORIGINAL:
+        return zh
+    if mode == SrtExportMode.TRANSLATED:
+        return vi or (zh if fallback_to_original else "")
+    # Bilingual: Chinese on top + translated line below
+    if zh and vi:
+        return f"{zh}\n{vi}"
+    return zh or vi
+
+
+def export_srt(
+    segments: Iterable[SubtitleSegment],
+    output_path: str | Path,
+    *,
+    mode: SrtExportMode | str = SrtExportMode.ORIGINAL,
+    fallback_to_original: bool = True,
+) -> Path:
     """Export non-ignored segments to UTF-8 SRT file without mutating user-edited text."""
     path = Path(output_path)
+    export_mode = SrtExportMode(mode)
     items = _visible_segments(segments)
     blocks: list[str] = []
-    for idx, seg in enumerate(items, start=1):
+    out_idx = 1
+    for seg in items:
+        cue_text = _format_segment_text(
+            seg, export_mode, fallback_to_original=fallback_to_original
+        )
+        if not cue_text:
+            continue
         start_str = format_srt_timestamp(seg.start_ms)
         end_str = format_srt_timestamp(max(seg.start_ms + 50, seg.end_ms))
-        blocks.append(f"{idx}\n{start_str} --> {end_str}\n{seg.text.strip()}\n")
+        blocks.append(f"{out_idx}\n{start_str} --> {end_str}\n{cue_text}\n")
+        out_idx += 1
     _atomic_write_text(path, "\n".join(blocks))
     return path
 
@@ -71,13 +103,17 @@ def export_txt(
     output_path: str | Path,
     *,
     include_timestamps: bool = False,
+    mode: SrtExportMode | str = SrtExportMode.ORIGINAL,
 ) -> Path:
     """Export non-ignored segments to UTF-8 TXT file without mutating user-edited text."""
     path = Path(output_path)
+    export_mode = SrtExportMode(mode)
     items = _visible_segments(segments)
     lines: list[str] = []
     for seg in items:
-        clean = seg.text.strip()
+        clean = _format_segment_text(seg, export_mode, fallback_to_original=True)
+        if not clean:
+            continue
         if include_timestamps:
             lines.append(f"{format_txt_timestamp(seg.start_ms)} {clean}")
         else:

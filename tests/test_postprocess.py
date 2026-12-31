@@ -278,6 +278,7 @@ def test_assemble_lines_word_ctc_edge_trim_and_top_clutter_filter():
 
 def test_core_palette_edge_trim_and_multiframe_consensus():
     import numpy as np
+
     from hardsub_extractor.ocr_engine import _refine_box_from_word_scores
     from hardsub_extractor.pipeline import _select_multiframe_consensus
 

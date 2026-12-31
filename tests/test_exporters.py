@@ -8,7 +8,13 @@ from hardsub_extractor.exporters import (
     load_session,
     save_session,
 )
-from hardsub_extractor.models import ExtractionConfig, ReviewStatus, ROIRect, SubtitleSegment
+from hardsub_extractor.models import (
+    ExtractionConfig,
+    ReviewStatus,
+    ROIRect,
+    SrtExportMode,
+    SubtitleSegment,
+)
 
 
 def test_timestamps_and_exporters(tmp_path):
@@ -43,3 +49,36 @@ def test_timestamps_and_exporters(tmp_path):
     assert loaded_cfg.roi.y == 0.8
     assert len(loaded_segs) == 3
     assert loaded_segs[2].status == ReviewStatus.APPROVED
+
+
+def test_bilingual_and_translated_srt_export_and_session_roundtrip(tmp_path):
+    segs = [
+        SubtitleSegment(
+            1, 0, 700, "什么？", 0.90, ReviewStatus.APPROVED, translated_text="Cái gì?"
+        ),
+        SubtitleSegment(
+            2, 700, 2000, "你把小师弟杀了？", 0.88, ReviewStatus.APPROVED,
+            translated_text="Ngươi giết Tiểu sư đệ rồi sao?",
+        ),
+    ]
+
+    bi_path = export_srt(segs, tmp_path / "bi.srt", mode=SrtExportMode.BILINGUAL)
+    bi_txt = bi_path.read_text(encoding="utf-8")
+    # Bilingual format MUST place Chinese on top + Vietnamese below.
+    assert "什么？\nCái gì?" in bi_txt
+    assert "你把小师弟杀了？\nNgươi giết Tiểu sư đệ rồi sao?" in bi_txt
+
+    vi_path = export_srt(segs, tmp_path / "vi.srt", mode=SrtExportMode.TRANSLATED)
+    vi_txt = vi_path.read_text(encoding="utf-8")
+    assert "Cái gì?" in vi_txt
+    assert "什么？" not in vi_txt
+
+    sess = save_session(
+        tmp_path / "sess_tr.json",
+        video_path="ep2.mp4",
+        config=ExtractionConfig(),
+        segments=segs,
+    )
+    _, _, loaded = load_session(sess)
+    assert loaded[0].translated_text == "Cái gì?"
+    assert loaded[1].translated_text == "Ngươi giết Tiểu sư đệ rồi sao?"

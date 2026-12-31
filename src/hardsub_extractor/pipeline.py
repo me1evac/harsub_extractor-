@@ -60,9 +60,10 @@ from .preprocessing import (
     has_subtitle_like_content,
     measure_change,
     measure_mask_change,
-    measure_mask_change_stable,
     preprocess_for_ocr,
 )
+
+ProgressCallback = Callable[[ExtractionStats], None]
 
 
 @dataclass

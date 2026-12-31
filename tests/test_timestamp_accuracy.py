@@ -82,7 +82,7 @@ def test_binary_search_refinement_hits_within_one_frame(tmp_path):
     one_frame_ms = 35  # 33.33ms at 30 fps
 
     max_err_refined = 0
-    for seg, (txt, exp_s, exp_e) in zip(segs_refined, expected):
+    for seg, (txt, exp_s, exp_e) in zip(segs_refined, expected, strict=True):
         assert seg.text == txt
         err_s = abs(seg.start_ms - exp_s)
         err_e = abs(seg.end_ms - exp_e)
@@ -92,7 +92,7 @@ def test_binary_search_refinement_hits_within_one_frame(tmp_path):
 
     # Verify strict improvement over coarse sampling
     max_err_coarse = 0
-    for seg, (_, exp_s, exp_e) in zip(segs_coarse, expected):
+    for seg, (_, exp_s, exp_e) in zip(segs_coarse, expected, strict=True):
         max_err_coarse = max(max_err_coarse, abs(seg.start_ms - exp_s), abs(seg.end_ms - exp_e))
     assert max_err_refined < max_err_coarse
     print(f"Max error refined: {max_err_refined}ms vs coarse: {max_err_coarse}ms")

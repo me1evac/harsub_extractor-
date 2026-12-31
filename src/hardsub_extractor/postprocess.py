@@ -477,6 +477,7 @@ def merge_two_segments(
     duration_ms = max(0, end_ms - start_ms)
 
     kept_text = dst.text.strip() or src.text.strip()
+    kept_translation = dst.translated_text.strip() or src.translated_text.strip()
     merged_conf = round(max(dst.confidence, src.confidence), 4)
     merged_count = max(1, dst.ocr_count) + max(1, src.ocr_count)
     thumb = dst.thumbnail_path or src.thumbnail_path
@@ -506,6 +507,7 @@ def merge_two_segments(
         reasons=merged_reasons,
         thumbnail_path=thumb,
         ocr_count=merged_count,
+        translated_text=kept_translation,
     )
 
     updated: list[SubtitleSegment] = []

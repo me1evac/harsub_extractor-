@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, fields
-from enum import Enum
-from typing import Any
+from enum import StrEnum
+from typing import Any, Literal
+
+OptimizeProfile = Literal["eco", "balanced", "turbo"]
+AccuracyMode = Literal["fast", "balanced", "accurate"]
+ExtractionStage = Literal["", "verify", "refine"]
+
+_VALID_OPTIMIZE_PROFILES: tuple[OptimizeProfile, ...] = ("eco", "balanced", "turbo")
+_VALID_ACCURACY_MODES: tuple[AccuracyMode, ...] = ("fast", "balanced", "accurate")
 
 
-class ReviewStatus(str, Enum):
+class ReviewStatus(StrEnum):
     """Verification state of an extracted subtitle segment."""
 
     VERIFIED = "verified"
@@ -16,12 +23,45 @@ class ReviewStatus(str, Enum):
     IGNORED = "ignored"
 
 
-class ScriptMode(str, Enum):
+class ScriptMode(StrEnum):
     """Chinese script handling mode after OCR."""
 
     AUTO = "auto"  # Keep RapidOCR output as-is
     SIMPLIFIED = "simplified"  # Convert Traditional -> Simplified (OpenCC t2s)
     TRADITIONAL = "traditional"  # Convert Simplified -> Traditional (OpenCC s2t)
+
+
+class TranslationProvider(StrEnum):
+    """Supported cloud AI model APIs for subtitle translation."""
+
+    GEMINI = "gemini"
+    OPENAI = "openai"
+    DEEPSEEK = "deepseek"
+    OPENROUTER = "openrouter"
+
+
+class SrtExportMode(StrEnum):
+    """SRT text formatting mode."""
+
+    ORIGINAL = "original"
+    TRANSLATED = "translated"
+    BILINGUAL = "bilingual"  # Chinese on top + translated line below
+
+
+class ApiErrorKind(StrEnum):
+    """Structured classification for translation API errors."""
+
+    OK = "ok"
+    EMPTY_KEY = "empty_key"
+    UNAUTHORIZED = "unauthorized"
+    FORBIDDEN = "forbidden"
+    MODEL_NOT_FOUND = "model_not_found"
+    RATE_LIMITED = "rate_limited"
+    QUOTA_EXHAUSTED = "quota_exhausted"
+    OFFLINE_NETWORK = "offline_network"
+    TIMEOUT = "timeout"
+    HTTP_ERROR = "http_error"
+    PARSE_ERROR = "parse_error"
 
 
 @dataclass
@@ -96,8 +136,8 @@ class ExtractionConfig:
     refine_timestamps: bool = True  # Binary-search exact ±1-frame boundaries (0 extra OCR)
     enhance_decoding: bool = False  # GPU hwaccel video decode + GPU OCR provider when available
     optimize_mode: bool = False  # Hybrid smart chunking + faster decode/refine tuning
-    optimize_profile: str = "balanced"  # "eco" | "balanced" | "turbo"
-    accuracy_mode: str = "balanced"  # "fast" | "balanced" | "accurate"
+    optimize_profile: OptimizeProfile = "balanced"
+    accuracy_mode: AccuracyMode = "balanced"
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -116,6 +156,10 @@ class ExtractionConfig:
                 raw["script_mode"] = ScriptMode(raw["script_mode"])
             except ValueError:
                 raw["script_mode"] = ScriptMode.AUTO
+        if raw.get("optimize_profile") not in _VALID_OPTIMIZE_PROFILES:
+            raw["optimize_profile"] = "balanced"
+        if raw.get("accuracy_mode") not in _VALID_ACCURACY_MODES:
+            raw["accuracy_mode"] = "balanced"
         return cls(**raw)
 
 
@@ -143,6 +187,7 @@ class SubtitleSegment:
     reasons: list[str] = field(default_factory=list)
     thumbnail_path: str | None = None
     ocr_count: int = 1
+    translated_text: str = ""
 
     @property
     def duration_ms(self) -> int:
@@ -169,6 +214,7 @@ class SubtitleSegment:
             reasons=list(data.get("reasons", [])),
             thumbnail_path=data.get("thumbnail_path"),
             ocr_count=int(data.get("ocr_count", 1)),
+            translated_text=str(data.get("translated_text") or ""),
         )
 
 
@@ -193,7 +239,7 @@ class ExtractionStats:
     pass2_sec: float = 0.0
     workers_used: int = 1
     chunk_count: int = 1
-    stage: str = ""
+    stage: ExtractionStage = ""
     stage_curr: int = 0
     stage_total: int = 0
 

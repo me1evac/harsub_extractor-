@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -65,7 +66,9 @@ from ..models import (
     ReviewStatus,
     ROIRect,
     ScriptMode,
+    SrtExportMode,
     SubtitleSegment,
+    TranslationProvider,
 )
 from ..ocr_engine import (
     EnhanceDiagnostics,
@@ -74,7 +77,15 @@ from ..ocr_engine import (
 )
 from ..pipeline import VideoInfo, extract_subtitles, inspect_video, read_frame_at
 from ..postprocess import merge_two_segments
+from ..translator import (
+    PROVIDER_SPECS,
+    TranslationConfig,
+    TranslationProgress,
+    TranslationSummary,
+    api_key_signature,
+)
 from .roi_canvas import ROICanvas
+from .translate_dialog import TranslateSettingsDialog, TranslateWorker
 
 _FONT_FAMILY = "Arial"
 _FONT_SCALE = 1.03
@@ -184,6 +195,9 @@ QFrame#Card {{
 QFrame#CardHeaderDivider {{
     background-color: {p['border_soft']};
     border: none;
+}}
+QWidget#TransparentPane {{
+    background: transparent;
 }}
 QFrame#PreviewStage {{
     background-color: {p['inner']};
@@ -658,7 +672,37 @@ class _CornerToast(QFrame):
         self._hide_timer.timeout.connect(self.hide)
         self.hide()
 
+    def _apply_toast_style(self, *, success: bool) -> None:
+        if success:
+            self.setStyleSheet(
+                "QFrame { background-color: #102819; border: 1px solid #16a34a; "
+                "border-radius: 8px; }"
+                "QLabel { color: #bbf7d0; background: transparent; border: none; font-weight: bold; }"
+                "QPushButton { background: transparent; color: #86efac; border: none; "
+                "padding: 2px 6px; font-weight: bold; }"
+                "QPushButton:hover { color: #ffffff; }"
+            )
+        else:
+            self.setStyleSheet(
+                "QFrame { background-color: #2c1414; border: 1px solid #dc2626; "
+                "border-radius: 8px; }"
+                "QLabel { color: #fecaca; background: transparent; border: none; font-weight: bold; }"
+                "QPushButton { background: transparent; color: #fca5a5; border: none; "
+                "padding: 2px 6px; font-weight: bold; }"
+                "QPushButton:hover { color: #ffffff; }"
+            )
+
+    def show_success(self, message: str, duration_ms: int = 5000) -> None:
+        self._apply_toast_style(success=True)
+        self._lbl.setText(f"✔  {message}")
+        self.adjustSize()
+        self.reposition()
+        self.show()
+        self.raise_()
+        self._hide_timer.start(duration_ms)
+
     def show_error(self, message: str, duration_ms: int = 7000) -> None:
+        self._apply_toast_style(success=False)
         self._lbl.setText(f"✖️  {message}")
         self.adjustSize()
         self.reposition()
@@ -925,6 +969,19 @@ class HardSubApp(QMainWindow):
         self._selected_seg_idx: int | None = None
         self._merge_undo_stack: list[tuple[list[SubtitleSegment], int | None]] = []
 
+        # Translate tab state (API settings scoped solely to Screen 3)
+        self._tr_provider: TranslationProvider = TranslationProvider.GEMINI
+        self._tr_models: dict[str, str] = {
+            p.value: spec.default_model for p, spec in PROVIDER_SPECS.items()
+        }
+        self._tr_keys: dict[str, str] = {}
+        self._tr_verified_sigs: dict[str, str] = {}
+        self._tr_available_models: dict[str, list[str]] = {}
+        self._tr_row_to_seg_idx: list[int] = []
+        self._tr_selected_seg_idx: int | None = None
+        self._tr_worker: TranslateWorker | None = None
+        self._tr_stop_event = threading.Event()
+
         self._worker: _ExtractWorker | None = None
         self._enhance_worker: _EnhanceCheckWorker | None = None
         self._stop_event = threading.Event()
@@ -962,6 +1019,7 @@ class HardSubApp(QMainWindow):
         self._stack = QStackedWidget()
         self._stack.addWidget(self._build_extract_view())
         self._stack.addWidget(self._build_review_view())
+        self._stack.addWidget(self._build_translate_view())
         outer.addWidget(self._stack, 1)
 
         outer.addWidget(self._build_footer())
@@ -996,6 +1054,11 @@ class HardSubApp(QMainWindow):
         self._nav_review_btn.setObjectName("SegBtn")
         self._nav_review_btn.clicked.connect(lambda: self._switch_tab("review"))
         st_l.addWidget(self._nav_review_btn)
+
+        self._nav_translate_btn = QPushButton()
+        self._nav_translate_btn.setObjectName("SegBtn")
+        self._nav_translate_btn.clicked.connect(lambda: self._switch_tab("translate"))
+        st_l.addWidget(self._nav_translate_btn)
 
         layout.addWidget(seg_track)
         layout.addStretch(1)
@@ -1778,25 +1841,295 @@ class HardSubApp(QMainWindow):
         outer.addLayout(split, 1)
         return page
 
+    # ------------------------------------------------------------------ Screen 3: Translate
+    def _build_translate_view(self) -> QWidget:
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(22, 18, 22, 18)
+        outer.setSpacing(14)
+
+        # Header row: title left | Feature-only API Settings + Translate + Export right
+        hdr_row = QHBoxLayout()
+        hdr_txt = QVBoxLayout()
+        hdr_txt.setSpacing(3)
+        self._tr_title_lbl = QLabel()
+        self._tr_title_lbl.setObjectName("PageTitle")
+        hdr_txt.addWidget(self._tr_title_lbl)
+        self._tr_sub_lbl = QLabel()
+        self._tr_sub_lbl.setObjectName("PageSubtitle")
+        hdr_txt.addWidget(self._tr_sub_lbl)
+        hdr_row.addLayout(hdr_txt, 1)
+
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(8)
+        self._btn_tr_settings = QPushButton()
+        self._btn_tr_settings.setMinimumHeight(34)
+        self._btn_tr_settings.clicked.connect(lambda: self._open_translate_settings(gate_mode=False))
+        ctrl_row.addWidget(self._btn_tr_settings)
+
+        self._btn_tr_missing = QPushButton()
+        self._btn_tr_missing.setMinimumHeight(34)
+        self._btn_tr_missing.clicked.connect(lambda: self._start_batch_translate(untranslated_only=True))
+        self._btn_tr_missing.setVisible(False)
+        ctrl_row.addWidget(self._btn_tr_missing)
+
+        self._btn_tr_run = QPushButton()
+        self._btn_tr_run.setObjectName("Primary")
+        self._btn_tr_run.setMinimumHeight(34)
+        self._btn_tr_run.clicked.connect(lambda: self._start_batch_translate(untranslated_only=False))
+        ctrl_row.addWidget(self._btn_tr_run)
+
+        self._btn_tr_stop = QPushButton()
+        self._btn_tr_stop.setObjectName("Danger")
+        self._btn_tr_stop.setMinimumHeight(34)
+        self._btn_tr_stop.clicked.connect(self._stop_translation)
+        self._btn_tr_stop.setVisible(False)
+        ctrl_row.addWidget(self._btn_tr_stop)
+
+        self._btn_tr_export = QToolButton()
+        self._btn_tr_export.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._btn_tr_export.setMinimumHeight(34)
+        self._tr_export_menu = QMenu(self)
+        self._act_export_bilingual = QAction(self._tr_export_menu)
+        self._act_export_bilingual.triggered.connect(
+            lambda: self._export_translated_srt(SrtExportMode.BILINGUAL)
+        )
+        self._act_export_translated = QAction(self._tr_export_menu)
+        self._act_export_translated.triggered.connect(
+            lambda: self._export_translated_srt(SrtExportMode.TRANSLATED)
+        )
+        self._tr_export_menu.addAction(self._act_export_bilingual)
+        self._tr_export_menu.addAction(self._act_export_translated)
+        self._btn_tr_export.setMenu(self._tr_export_menu)
+        ctrl_row.addWidget(self._btn_tr_export)
+        hdr_row.addLayout(ctrl_row)
+        outer.addLayout(hdr_row)
+
+        # Progress strip (shown while batch translating)
+        self._tr_progress_wrap = QFrame()
+        self._tr_progress_wrap.setObjectName("Card")
+        pw_l = QVBoxLayout(self._tr_progress_wrap)
+        pw_l.setContentsMargins(14, 10, 14, 10)
+        pw_l.setSpacing(6)
+        self._tr_progress_lbl = QLabel()
+        pw_l.addWidget(self._tr_progress_lbl)
+        self._tr_progress_bar = QProgressBar()
+        self._tr_progress_bar.setRange(0, 1000)
+        pw_l.addWidget(self._tr_progress_bar)
+        self._tr_progress_wrap.setVisible(False)
+        outer.addWidget(self._tr_progress_wrap)
+
+        # Split: 2-col Approved subtitles table (left) | Focused Inspector (right)
+        split = QHBoxLayout()
+        split.setSpacing(14)
+
+        left = QFrame()
+        left.setObjectName("Card")
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(0)
+
+        l_top = QHBoxLayout()
+        l_top.setContentsMargins(16, 12, 16, 12)
+        self._tr_list_title_lbl = QLabel()
+        self._tr_list_title_lbl.setObjectName("CardTitle")
+        l_top.addWidget(self._tr_list_title_lbl)
+        l_top.addStretch(1)
+        ll.addLayout(l_top)
+        ll.addWidget(_divider())
+
+        self._tr_table_stack = QStackedWidget()
+        empty_tr = QWidget()
+        empty_tr.setStyleSheet("background: transparent;")
+        et_l = QVBoxLayout(empty_tr)
+        et_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        et_l.setSpacing(10)
+        et_badge = QFrame()
+        et_badge.setObjectName("IconBadge")
+        et_badge.setFixedSize(44, 44)
+        etb_l = QVBoxLayout(et_badge)
+        etb_l.setContentsMargins(0, 0, 0, 0)
+        etb_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._tr_icon_lbl = QLabel()
+        etb_l.addWidget(self._tr_icon_lbl)
+        et_l.addWidget(et_badge, 0, Qt.AlignmentFlag.AlignCenter)
+        self._tr_empty_title = QLabel()
+        self._tr_empty_title.setObjectName("EmptyTitle")
+        et_l.addWidget(self._tr_empty_title, 0, Qt.AlignmentFlag.AlignCenter)
+        self._tr_empty_hint = QLabel()
+        self._tr_empty_hint.setObjectName("Muted")
+        et_l.addWidget(self._tr_empty_hint, 0, Qt.AlignmentFlag.AlignCenter)
+        self._btn_go_review = QPushButton()
+        self._btn_go_review.clicked.connect(lambda: self._switch_tab("review"))
+        et_l.addSpacing(4)
+        et_l.addWidget(self._btn_go_review, 0, Qt.AlignmentFlag.AlignCenter)
+
+        # Focused 2-column table ONLY: Original (ZH) | Vietnamese (VI) — no drag-to-merge!
+        self._tr_table = QTableWidget(0, 2)
+        self._tr_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._tr_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._tr_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._tr_table.verticalHeader().setVisible(False)
+        self._tr_table.verticalHeader().setDefaultSectionSize(34)
+        self._tr_table.setAlternatingRowColors(True)
+        tr_hdr = self._tr_table.horizontalHeader()
+        tr_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        tr_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self._tr_table.itemSelectionChanged.connect(self._on_tr_row_select)
+
+        self._tr_table_stack.addWidget(empty_tr)
+        self._tr_table_stack.addWidget(self._tr_table)
+        ll.addWidget(self._tr_table_stack, 1)
+
+        ll.addWidget(_divider())
+        l_bot = QHBoxLayout()
+        l_bot.setContentsMargins(16, 10, 14, 10)
+        self._tr_counts_lbl = QLabel()
+        self._tr_counts_lbl.setObjectName("Muted")
+        l_bot.addWidget(self._tr_counts_lbl)
+        l_bot.addStretch(1)
+        ll.addLayout(l_bot)
+        split.addWidget(left, 56)
+
+        # Right card: Focused Subtitle inspector (Original + Vietnamese + Save, Jump to frame, Re-translate)
+        right = QFrame()
+        right.setObjectName("Card")
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(0)
+
+        r_top = QHBoxLayout()
+        r_top.setContentsMargins(16, 12, 16, 12)
+        self._tr_ins_title_lbl = QLabel()
+        self._tr_ins_title_lbl.setObjectName("CardTitle")
+        r_top.addWidget(self._tr_ins_title_lbl)
+        rl.addLayout(r_top)
+        rl.addWidget(_divider())
+
+        self._tr_ins_stack = QStackedWidget()
+        empty_ins = QWidget()
+        empty_ins.setStyleSheet("background: transparent;")
+        ei_l = QVBoxLayout(empty_ins)
+        ei_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ei_l.setSpacing(10)
+        ei_badge = QFrame()
+        ei_badge.setObjectName("IconBadge")
+        ei_badge.setFixedSize(44, 44)
+        eib_l = QVBoxLayout(ei_badge)
+        eib_l.setContentsMargins(0, 0, 0, 0)
+        eib_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._tr_inspect_icon_lbl = QLabel()
+        eib_l.addWidget(self._tr_inspect_icon_lbl)
+        ei_l.addWidget(ei_badge, 0, Qt.AlignmentFlag.AlignCenter)
+        self._tr_empty_ins_title = QLabel()
+        self._tr_empty_ins_title.setObjectName("EmptyTitle")
+        ei_l.addWidget(self._tr_empty_ins_title, 0, Qt.AlignmentFlag.AlignCenter)
+        self._tr_empty_ins_hint = QLabel()
+        self._tr_empty_ins_hint.setObjectName("Muted")
+        self._tr_empty_ins_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ei_l.addWidget(self._tr_empty_ins_hint, 0, Qt.AlignmentFlag.AlignCenter)
+        self._tr_ins_stack.addWidget(empty_ins)
+
+        ins = QWidget()
+        ins.setObjectName("TransparentPane")
+        il = QVBoxLayout(ins)
+        il.setContentsMargins(16, 14, 16, 14)
+        il.setSpacing(10)
+
+        self._tr_thumb_label = QLabel()
+        self._tr_thumb_label.setObjectName("ThumbBox")
+        self._tr_thumb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._tr_thumb_label.setMinimumHeight(104)
+        il.addWidget(self._tr_thumb_label)
+
+        self._tr_orig_lbl = QLabel()
+        self._tr_orig_lbl.setObjectName("Muted")
+        il.addWidget(self._tr_orig_lbl)
+        self._tr_edit_zh = QTextEdit()
+        il.addWidget(self._tr_edit_zh, 1)
+
+        self._tr_vi_lbl = QLabel()
+        self._tr_vi_lbl.setObjectName("Muted")
+        il.addWidget(self._tr_vi_lbl)
+        self._tr_edit_vi = QTextEdit()
+        il.addWidget(self._tr_edit_vi, 1)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        self._btn_tr_save = QPushButton()
+        self._btn_tr_save.setObjectName("Primary")
+        self._btn_tr_save.setMinimumHeight(34)
+        self._btn_tr_save.clicked.connect(self._tr_save_current)
+        btns.addWidget(self._btn_tr_save, 1)
+
+        self._btn_tr_jump = QPushButton()
+        self._btn_tr_jump.setMinimumHeight(34)
+        self._btn_tr_jump.clicked.connect(self._tr_jump_to_frame)
+        btns.addWidget(self._btn_tr_jump, 1)
+
+        self._btn_tr_retranslate = QPushButton()
+        self._btn_tr_retranslate.setMinimumHeight(34)
+        self._btn_tr_retranslate.clicked.connect(self._tr_retranslate_current)
+        btns.addWidget(self._btn_tr_retranslate, 1)
+        il.addLayout(btns)
+
+        self._tr_ins_stack.addWidget(ins)
+        rl.addWidget(self._tr_ins_stack, 1)
+        split.addWidget(right, 44)
+
+        outer.addLayout(split, 1)
+        return page
+
     # ------------------------------------------------------------------ State & Theme
     def _repolish(self, widget: QWidget) -> None:
         widget.style().unpolish(widget)
         widget.style().polish(widget)
 
     def _switch_tab(self, name: str) -> None:
+        if name == "translate" and not self._has_verified_translation_api():
+            prev_tab = self._active_tab if self._active_tab in ("extract", "review") else "review"
+            self._active_tab = "translate"
+            self._stack.setCurrentIndex(2)
+            self._nav_extract_btn.setObjectName("SegBtn")
+            self._nav_review_btn.setObjectName("SegBtn")
+            self._nav_translate_btn.setObjectName("SegBtnActive")
+            self._footer_right.setText(self._t("footer_translate_right"))
+            self._repolish(self._nav_extract_btn)
+            self._repolish(self._nav_review_btn)
+            self._repolish(self._nav_translate_btn)
+            self._refresh_translate_table()
+            self._update_translate_api_ui()
+            if self._open_translate_settings(gate_mode=True) != QDialog.DialogCode.Accepted or not self._has_verified_translation_api():
+                self._switch_tab(prev_tab)
+                return
+            self._update_translate_api_ui()
+            self._update_footer_left()
+            return
+
         self._active_tab = name
         if name == "extract":
             self._stack.setCurrentIndex(0)
             self._nav_extract_btn.setObjectName("SegBtnActive")
             self._nav_review_btn.setObjectName("SegBtn")
+            self._nav_translate_btn.setObjectName("SegBtn")
             self._footer_right.setText(self._t("footer_extract_right"))
+        elif name == "translate":
+            self._stack.setCurrentIndex(2)
+            self._nav_translate_btn.setObjectName("SegBtnActive")
+            self._nav_extract_btn.setObjectName("SegBtn")
+            self._nav_review_btn.setObjectName("SegBtn")
+            self._footer_right.setText(self._t("footer_translate_right"))
+            self._refresh_translate_table()
+            self._update_translate_api_ui()
         else:
             self._stack.setCurrentIndex(1)
             self._nav_review_btn.setObjectName("SegBtnActive")
             self._nav_extract_btn.setObjectName("SegBtn")
+            self._nav_translate_btn.setObjectName("SegBtn")
             self._footer_right.setText(self._t("footer_review_right"))
         self._repolish(self._nav_extract_btn)
         self._repolish(self._nav_review_btn)
+        self._repolish(self._nav_translate_btn)
         self._update_footer_left()
 
     def _set_filter(self, mode: str) -> None:
@@ -1839,9 +2172,34 @@ class HardSubApp(QMainWindow):
             self._script_mode = ScriptMode(str(data.get("script_mode", ScriptMode.AUTO.value)))
         except ValueError:
             self._script_mode = ScriptMode.AUTO
+        try:
+            self._tr_provider = TranslationProvider(
+                str(data.get("translation_provider", TranslationProvider.GEMINI.value))
+            )
+        except ValueError:
+            self._tr_provider = TranslationProvider.GEMINI
+        raw_models = data.get("translation_models")
+        if isinstance(raw_models, dict):
+            for k, v in raw_models.items():
+                if str(k) and str(v).strip():
+                    self._tr_models[str(k)] = str(v).strip()
+        raw_keys = data.get("translation_api_keys")
+        if isinstance(raw_keys, dict):
+            self._tr_keys = {str(k): str(v) for k, v in raw_keys.items() if str(k)}
+        raw_sigs = data.get("translation_verified_sigs")
+        if isinstance(raw_sigs, dict):
+            self._tr_verified_sigs = {str(k): str(v) for k, v in raw_sigs.items() if str(k) and str(v)}
+        raw_avail = data.get("translation_available_models")
+        if isinstance(raw_avail, dict):
+            self._tr_available_models = {
+                str(k): [str(m).strip() for m in v if str(m).strip()]
+                for k, v in raw_avail.items()
+                if str(k) and isinstance(v, list)
+            }
         self._update_optimize_buttons()
         self._update_accuracy_buttons()
         self._update_script_buttons()
+        self._update_translate_api_ui()
         if saved_enh:
             self._enhance_decoding = True
             self._update_enhance_buttons()
@@ -1862,6 +2220,11 @@ class HardSubApp(QMainWindow):
                         "optimize_profile": self._optimize_profile,
                         "accuracy_mode": self._accuracy_mode,
                         "script_mode": self._script_mode.value,
+                        "translation_provider": self._tr_provider.value,
+                        "translation_models": self._tr_models,
+                        "translation_api_keys": self._tr_keys,
+                        "translation_verified_sigs": self._tr_verified_sigs,
+                        "translation_available_models": self._tr_available_models,
                     },
                     indent=2,
                 ),
@@ -2067,7 +2430,13 @@ class HardSubApp(QMainWindow):
         self._review_icon_lbl.setPixmap(
             _make_vector_icon("subtitles", p["text_2"], 20).pixmap(20, 20)
         )
+        self._tr_icon_lbl.setPixmap(
+            _make_vector_icon("subtitles", p["text_2"], 20).pixmap(20, 20)
+        )
         self._inspect_icon_lbl.setPixmap(_make_vector_icon("search", p["text_2"], 20).pixmap(20, 20))
+        self._tr_inspect_icon_lbl.setPixmap(
+            _make_vector_icon("search", p["text_2"], 20).pixmap(20, 20)
+        )
         self._btn_reset.setIcon(_make_vector_icon("reset", p["text_2"], 14))
         self._btn_session.setIcon(_make_vector_icon("folder", p["text"], 15))
         self._btn_session.setIconSize(QSize(15, 15))
@@ -2077,13 +2446,17 @@ class HardSubApp(QMainWindow):
         self._btn_settings.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self._btn_export.setIcon(_make_vector_icon("export", p["text"], 14))
         self._btn_export.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._btn_tr_export.setIcon(_make_vector_icon("export", p["text"], 14))
+        self._btn_tr_export.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._refresh_table()
+        self._refresh_translate_table()
 
     def _apply_translations(self) -> None:
         self.setWindowTitle(self._t("app_title"))
         self._brand_lbl.setText(self._t("brand"))
         self._nav_extract_btn.setText(f"1  {self._t('tab_extract')}")
         self._nav_review_btn.setText(f"2  {self._t('tab_review')}")
+        self._nav_translate_btn.setText(f"3  {self._t('tab_translate')}")
         self._btn_session.setText(f" {self._t('session_btn')}")
         self._act_open_session.setText(self._t("open_session"))
         self._act_save_session.setText(self._t("save_session"))
@@ -2188,13 +2561,39 @@ class HardSubApp(QMainWindow):
         self._btn_delete.setText(self._t("delete_btn"))
         self._btn_jump.setText(self._t("jump_frame"))
 
-        self._footer_right.setText(
-            self._t("footer_extract_right")
-            if self._active_tab == "extract"
-            else self._t("footer_review_right")
+        # Translate screen
+        self._tr_title_lbl.setText(self._t("translate_title"))
+        self._btn_tr_run.setText(self._t("tr_translate_all"))
+        self._btn_tr_stop.setText(self._t("tr_stop_btn"))
+        self._btn_tr_export.setText(f" {self._t('export_btn')}")
+        self._act_export_bilingual.setText(self._t("tr_export_bilingual_srt"))
+        self._act_export_translated.setText(self._t("tr_export_translated_srt"))
+        self._tr_list_title_lbl.setText(self._t("tr_approved_list_title"))
+        self._tr_table.setHorizontalHeaderLabels(
+            [self._t("tr_col_original"), self._t("tr_col_vietnamese")]
         )
+        self._tr_empty_title.setText(self._t("tr_empty_title"))
+        self._tr_empty_hint.setText(self._t("tr_empty_hint"))
+        self._btn_go_review.setText(f"←  {self._t('tr_go_to_review')}")
+        self._tr_ins_title_lbl.setText(self._t("inspector_title"))
+        self._tr_empty_ins_title.setText(self._t("empty_inspector_title"))
+        self._tr_empty_ins_hint.setText(self._t("empty_inspector_hint"))
+        self._tr_orig_lbl.setText(self._t("tr_original_label"))
+        self._tr_vi_lbl.setText(self._t("tr_vietnamese_label"))
+        self._btn_tr_save.setText(self._t("save_edit"))
+        self._btn_tr_jump.setText(self._t("jump_frame"))
+        self._btn_tr_retranslate.setText(self._t("tr_retranslate_btn"))
+        self._update_translate_api_ui()
+
+        if self._active_tab == "extract":
+            self._footer_right.setText(self._t("footer_extract_right"))
+        elif self._active_tab == "translate":
+            self._footer_right.setText(self._t("footer_translate_right"))
+        else:
+            self._footer_right.setText(self._t("footer_review_right"))
         self._update_footer_left()
         self._refresh_table()
+        self._refresh_translate_table()
 
     def _update_footer_left(self) -> None:
         if self._worker is not None and self._worker.isRunning():
@@ -2254,9 +2653,12 @@ class HardSubApp(QMainWindow):
         self._segments = []
         self._row_to_seg_idx = []
         self._selected_seg_idx = None
+        self._tr_row_to_seg_idx = []
+        self._tr_selected_seg_idx = None
         self._merge_undo_stack = []
         self._last_done_stats = None
         self._refresh_table()
+        self._refresh_translate_table()
         dur = _format_duration_short(info.duration_ms)
         self._preview_file_lbl.setText(
             f"{Path(path).name} · {info.width}×{info.height} · {dur}"
@@ -2443,9 +2845,11 @@ class HardSubApp(QMainWindow):
             seg.status = _normalize_status(seg.status)
         self._segments = segments
         self._selected_seg_idx = None
+        self._tr_selected_seg_idx = None
         self._merge_undo_stack = []
         self._last_done_stats = stats
         self._refresh_table()
+        self._refresh_translate_table()
         self._update_footer_left()
         self._switch_tab("review")
 
@@ -2830,16 +3234,384 @@ class HardSubApp(QMainWindow):
         self._selected_seg_idx = None
         self._merge_undo_stack = []
         self._segments = cleaned
+        self._tr_selected_seg_idx = None
         self._refresh_table()
+        self._refresh_translate_table()
         self._switch_tab("review")
+
+    # ------------------------------------------------------------------ Translate Screen (Approved Only)
+    def _current_tr_model(self) -> str:
+        spec = PROVIDER_SPECS[self._tr_provider]
+        return self._tr_models.get(self._tr_provider.value, spec.default_model) or spec.default_model
+
+    def _current_tr_key(self) -> str:
+        return self._tr_keys.get(self._tr_provider.value, "").strip()
+
+    def _has_verified_translation_api(self) -> bool:
+        key = self._current_tr_key()
+        if not key:
+            return False
+        models = self._tr_available_models.get(self._tr_provider.value, [])
+        if not models:
+            return False
+        sig = api_key_signature(self._tr_provider, key)
+        return self._tr_verified_sigs.get(self._tr_provider.value) == sig
+
+    def _update_translate_api_ui(self) -> None:
+        ok = self._has_verified_translation_api()
+        spec = PROVIDER_SPECS[self._tr_provider]
+        if ok:
+            self._btn_tr_settings.setText(
+                self._t("tr_api_settings_ok", provider=spec.short_name)
+            )
+            self._btn_tr_settings.setStyleSheet(
+                f"color: { _THEMES[self._theme]['green_fg'] };"
+            )
+        else:
+            self._btn_tr_settings.setText(self._t("tr_api_settings_locked"))
+            self._btn_tr_settings.setStyleSheet(
+                f"color: { _THEMES[self._theme]['amber_fg'] };"
+            )
+        running = self._tr_worker is not None and self._tr_worker.isRunning()
+        has_rows = bool(self._tr_row_to_seg_idx)
+        self._btn_tr_run.setEnabled(ok and has_rows and not running)
+        self._btn_tr_missing.setEnabled(ok and has_rows and not running)
+        self._btn_tr_retranslate.setEnabled(
+            ok and self._tr_selected_seg_idx is not None and not running
+        )
+
+    def _on_translate_settings_changed(
+        self,
+        prov: TranslationProvider,
+        models: dict[str, str],
+        keys: dict[str, str],
+        verified_sigs: dict[str, str],
+        available_models: dict[str, list[str]],
+    ) -> None:
+        self._tr_provider = prov
+        self._tr_models = dict(models)
+        self._tr_keys = dict(keys)
+        self._tr_verified_sigs = dict(verified_sigs)
+        self._tr_available_models = {k: list(v) for k, v in available_models.items()}
+        self._update_translate_api_ui()
+        self._save_local_settings()
+
+    def _on_translate_toast(self, ok: bool, message: str) -> None:
+        if ok:
+            self._toast.show_success(message)
+        else:
+            self._toast.show_error(message)
+
+    def _open_translate_settings(self, *, gate_mode: bool = False) -> int:
+        dlg = TranslateSettingsDialog(
+            t_fn=self._t,
+            theme_tokens=_THEMES[self._theme],
+            is_dark=(self._theme == "dark"),
+            active_provider=self._tr_provider,
+            models_by_provider=self._tr_models,
+            keys_by_provider=self._tr_keys,
+            verified_sigs=self._tr_verified_sigs,
+            available_models_by_provider=self._tr_available_models,
+            gate_mode=gate_mode,
+            on_state_changed=self._on_translate_settings_changed,
+            on_toast=self._on_translate_toast,
+            parent=self,
+        )
+        res = dlg.exec()
+        self._update_translate_api_ui()
+        return res
+
+    def _refresh_translate_table(self) -> None:
+        prev_seg_idx = self._tr_selected_seg_idx
+        self._tr_table.blockSignals(True)
+        self._tr_table.setRowCount(0)
+        self._tr_row_to_seg_idx = []
+
+        p = _THEMES[self._theme]
+        approved_indices: list[int] = []
+        unapproved_count = 0
+        for idx, seg in enumerate(self._segments):
+            status = _normalize_status(seg.status)
+            if status == ReviewStatus.APPROVED and seg.text.strip():
+                approved_indices.append(idx)
+            elif status == ReviewStatus.NEEDS_REVIEW and seg.text.strip():
+                unapproved_count += 1
+
+        row_to_select: int | None = None
+        translated_cnt = 0
+        for idx in approved_indices:
+            seg = self._segments[idx]
+            r = self._tr_table.rowCount()
+            self._tr_table.insertRow(r)
+            self._tr_row_to_seg_idx.append(idx)
+
+            zh_txt = seg.text.replace("\n", " / ")
+            vi_raw = seg.translated_text.strip()
+            if vi_raw:
+                translated_cnt += 1
+            vi_txt = vi_raw.replace("\n", " / ") if vi_raw else "—"
+
+            bg = QColor(p["card"] if r % 2 == 0 else p["inner"])
+            zh_item = QTableWidgetItem(zh_txt)
+            zh_item.setBackground(bg)
+            zh_item.setForeground(QColor(p["text"]))
+            vi_item = QTableWidgetItem(vi_txt)
+            vi_item.setBackground(bg)
+            vi_item.setForeground(QColor(p["text"] if vi_raw else p["muted"]))
+            self._tr_table.setItem(r, 0, zh_item)
+            self._tr_table.setItem(r, 1, vi_item)
+
+            if prev_seg_idx == idx:
+                row_to_select = r
+
+        self._tr_table.blockSignals(False)
+        total_app = len(approved_indices)
+        missing_cnt = total_app - translated_cnt
+        self._tr_table_stack.setCurrentIndex(1 if total_app > 0 else 0)
+        if total_app > 0:
+            self._tr_sub_lbl.setText(
+                self._t("translate_sub_counts", approved=total_app, hidden=unapproved_count)
+            )
+        else:
+            self._tr_sub_lbl.setText(self._t("translate_sub_empty"))
+        self._tr_counts_lbl.setText(
+            self._t("tr_counts_label", total=total_app, translated=translated_cnt)
+        )
+        self._btn_tr_missing.setText(self._t("tr_translate_missing", count=missing_cnt))
+        self._btn_tr_missing.setVisible(translated_cnt > 0 and missing_cnt > 0)
+        self._btn_tr_export.setEnabled(total_app > 0)
+
+        if row_to_select is not None:
+            self._tr_table.selectRow(row_to_select)
+            self._load_tr_segment_into_editor(prev_seg_idx)
+        else:
+            self._tr_selected_seg_idx = None
+            self._tr_ins_stack.setCurrentIndex(0)
+        self._update_translate_api_ui()
+
+    def _on_tr_row_select(self) -> None:
+        rows = self._tr_table.selectionModel().selectedRows()
+        if not rows:
+            return
+        r = rows[0].row()
+        if 0 <= r < len(self._tr_row_to_seg_idx):
+            self._load_tr_segment_into_editor(self._tr_row_to_seg_idx[r])
+
+    def _load_tr_segment_into_editor(self, idx: int) -> None:
+        if not (0 <= idx < len(self._segments)):
+            return
+        self._tr_selected_seg_idx = idx
+        self._tr_ins_stack.setCurrentIndex(1)
+        seg = self._segments[idx]
+        self._tr_edit_zh.setPlainText(seg.text)
+        self._tr_edit_vi.setPlainText(seg.translated_text)
+        if seg.thumbnail_path and os.path.exists(seg.thumbnail_path):
+            pix = QPixmap(seg.thumbnail_path)
+            if not pix.isNull():
+                self._tr_thumb_label.setPixmap(
+                    pix.scaled(
+                        380,
+                        104,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+                self._update_translate_api_ui()
+                return
+        self._tr_thumb_label.clear()
+        self._tr_thumb_label.setText(self._t("thumb_missing"))
+        self._update_translate_api_ui()
+
+    def _tr_save_current(self) -> None:
+        if self._tr_selected_seg_idx is None or not (
+            0 <= self._tr_selected_seg_idx < len(self._segments)
+        ):
+            return
+        seg = self._segments[self._tr_selected_seg_idx]
+        zh = self._tr_edit_zh.toPlainText().strip()
+        if zh:
+            seg.text = zh
+        seg.translated_text = self._tr_edit_vi.toPlainText().strip()
+        self._refresh_table()
+        self._refresh_translate_table()
+        self._toast.show_success(self._t("tr_saved_msg"))
+
+    def _tr_jump_to_frame(self) -> None:
+        if self._tr_selected_seg_idx is None or not self._video_path:
+            return
+        seg = self._segments[self._tr_selected_seg_idx]
+        self._switch_tab("extract")
+        self._scrub_slider.setValue(seg.start_ms)
+        self._show_preview_at(seg.start_ms)
+
+    def _build_translation_config(self) -> TranslationConfig:
+        return TranslationConfig(
+            provider=self._tr_provider,
+            model=self._current_tr_model(),
+            api_key=self._current_tr_key(),
+        )
+
+    def _ensure_translate_ready(self) -> bool:
+        if self._has_verified_translation_api():
+            return True
+        res = self._open_translate_settings(gate_mode=True)
+        return res == QDialog.DialogCode.Accepted and self._has_verified_translation_api()
+
+    def _start_batch_translate(self, *, untranslated_only: bool) -> None:
+        if self._tr_worker is not None and self._tr_worker.isRunning():
+            return
+        if not self._ensure_translate_ready():
+            return
+        if not self._tr_row_to_seg_idx:
+            return
+
+        self._tr_stop_event.clear()
+        self._tr_progress_wrap.setVisible(True)
+        self._tr_progress_bar.setValue(0)
+        self._tr_progress_lbl.setText(
+            self._t("tr_progress_batch", batch=1, total_batches=1, done=0, total=len(self._tr_row_to_seg_idx))
+        )
+        self._btn_tr_run.setVisible(False)
+        self._btn_tr_missing.setVisible(False)
+        self._btn_tr_stop.setVisible(True)
+
+        self._tr_worker = TranslateWorker(
+            self._segments,
+            self._build_translation_config(),
+            self._tr_stop_event,
+            target_indices=list(self._tr_row_to_seg_idx),
+            untranslated_only=untranslated_only,
+            parent=self,
+        )
+        self._tr_worker.progress.connect(self._on_tr_progress)
+        self._tr_worker.finished_batch.connect(self._on_tr_batch_done)
+        self._tr_worker.failed.connect(self._on_tr_error)
+        self._tr_worker.start()
+        self._update_translate_api_ui()
+
+    def _tr_retranslate_current(self) -> None:
+        if self._tr_selected_seg_idx is None:
+            return
+        if self._tr_worker is not None and self._tr_worker.isRunning():
+            return
+        if not self._ensure_translate_ready():
+            return
+        idx = self._tr_selected_seg_idx
+        self._segments[idx].text = self._tr_edit_zh.toPlainText().strip() or self._segments[idx].text
+        self._tr_stop_event.clear()
+        self._btn_tr_retranslate.setEnabled(False)
+        self._tr_worker = TranslateWorker(
+            self._segments,
+            self._build_translation_config(),
+            self._tr_stop_event,
+            single_index=idx,
+            parent=self,
+        )
+        self._tr_worker.finished_single.connect(self._on_tr_single_done)
+        self._tr_worker.failed.connect(self._on_tr_error)
+        self._tr_worker.start()
+
+    def _stop_translation(self) -> None:
+        self._tr_stop_event.set()
+        self._btn_tr_stop.setEnabled(False)
+
+    def _on_tr_progress(self, prog: TranslationProgress) -> None:
+        frac = min(1.0, prog.done / max(1, prog.total))
+        self._tr_progress_bar.setValue(int(round(frac * 1000)))
+        self._tr_progress_lbl.setText(
+            self._t(
+                "tr_progress_batch",
+                batch=prog.batch_idx,
+                total_batches=prog.total_batches,
+                done=prog.done,
+                total=prog.total,
+            )
+        )
+        self._refresh_translate_table()
+
+    def _finish_tr_ui(self) -> None:
+        self._btn_tr_stop.setVisible(False)
+        self._btn_tr_stop.setEnabled(True)
+        self._btn_tr_run.setVisible(True)
+        self._tr_progress_wrap.setVisible(False)
+        self._update_translate_api_ui()
+
+    def _on_tr_batch_done(self, summary: TranslationSummary) -> None:
+        self._finish_tr_ui()
+        self._refresh_translate_table()
+        if summary.aborted_reason and summary.aborted_reason != "Cancelled":
+            self._toast.show_error(summary.aborted_reason)
+        else:
+            self._toast.show_success(
+                self._t(
+                    "tr_done_msg",
+                    count=summary.translated_count,
+                    total=summary.total_targeted,
+                )
+            )
+
+    def _on_tr_single_done(self, idx: int, _vi: str) -> None:
+        self._finish_tr_ui()
+        self._refresh_translate_table()
+        if self._tr_selected_seg_idx == idx:
+            self._load_tr_segment_into_editor(idx)
+        self._toast.show_success(self._t("tr_retranslated_msg", index=idx + 1))
+
+    def _on_tr_error(self, message: str) -> None:
+        self._finish_tr_ui()
+        self._toast.show_error(message)
+
+    def _export_translated_srt(self, mode: SrtExportMode) -> None:
+        approved_segs = [
+            self._segments[i] for i in self._tr_row_to_seg_idx if 0 <= i < len(self._segments)
+        ]
+        if not approved_segs:
+            QMessageBox.information(
+                self, self._t("dlg_nothing_export_title"), self._t("tr_empty_hint")
+            )
+            return
+        if not any(s.translated_text.strip() for s in approved_segs):
+            ans = QMessageBox.question(
+                self,
+                self._t("dlg_nothing_export_title"),
+                self._t("tr_no_translated_warn"),
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        suffix = "_bilingual.srt" if mode == SrtExportMode.BILINGUAL else "_vi.srt"
+        default_name = (
+            Path(self._video_path).stem + suffix
+            if self._video_path
+            else f"subtitles{suffix}"
+        )
+        title = (
+            self._t("tr_export_bilingual_srt")
+            if mode == SrtExportMode.BILINGUAL
+            else self._t("tr_export_translated_srt")
+        )
+        out, _ = QFileDialog.getSaveFileName(
+            self, title, default_name, "SRT Subtitles (*.srt);;All files (*.*)"
+        )
+        if out:
+            try:
+                export_srt(approved_segs, out, mode=mode)
+            except Exception as exc:
+                QMessageBox.critical(self, self._t("dlg_extract_error"), str(exc))
+                return
+            QMessageBox.information(
+                self, self._t("dlg_exported_title"), self._t("dlg_exported_srt_msg", path=out)
+            )
 
     def closeEvent(self, event) -> None:
         self._pause_event.clear()
         self._stop_event.set()
+        self._tr_stop_event.set()
         if self._worker is not None and self._worker.isRunning():
             self._worker.wait(3000)
         if self._enhance_worker is not None and self._enhance_worker.isRunning():
             self._enhance_worker.wait(3000)
+        if self._tr_worker is not None and self._tr_worker.isRunning():
+            self._tr_worker.wait(3000)
         event.accept()
 
 
