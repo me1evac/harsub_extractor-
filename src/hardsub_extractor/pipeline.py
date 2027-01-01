@@ -104,18 +104,26 @@ def inspect_video(video_path: str | Path) -> VideoInfo:
         cap.release()
 
 
+def read_frame_with_cap(cap: cv2.VideoCapture, timestamp_ms: int) -> np.ndarray | None:
+    """Seek and decode a single BGR frame using an already-open VideoCapture."""
+    if not cap.isOpened():
+        return None
+    cap.set(cv2.CAP_PROP_POS_MSEC, max(0, int(timestamp_ms)))
+    ok, frame = cap.read()
+    if not ok or frame is None:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        ok, frame = cap.read()
+    return frame if ok and frame is not None else None
+
+
 def read_frame_at(video_path: str | Path, timestamp_ms: int) -> np.ndarray:
     """Seek and decode a single BGR frame for preview/ROI selection."""
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise ValueError(f"Cannot open video file: {video_path}")
     try:
-        cap.set(cv2.CAP_PROP_POS_MSEC, max(0, int(timestamp_ms)))
-        ok, frame = cap.read()
-        if not ok or frame is None:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-            ok, frame = cap.read()
-        if not ok or frame is None:
+        frame = read_frame_with_cap(cap, timestamp_ms)
+        if frame is None:
             raise ValueError(f"Failed to read frame at {timestamp_ms}ms from {video_path}")
         return frame
     finally:

@@ -25,6 +25,8 @@ binaries += collect_dynamic_libs("onnxruntime")
 hiddenimports = [
     "hardsub_extractor",
     "hardsub_extractor.gui.app",
+    "hardsub_extractor.gui.editor_tab",
+    "hardsub_extractor.gui.export_dialog",
     "hardsub_extractor.gui.roi_canvas",
     "hardsub_extractor.gui.translate_dialog",
     "hardsub_extractor.i18n",
@@ -34,6 +36,7 @@ hiddenimports = [
     "hardsub_extractor.postprocess",
     "hardsub_extractor.preprocessing",
     "hardsub_extractor.translator",
+    "hardsub_extractor.video_editor",
     "hardsub_extractor.exporters",
     "rapidocr_onnxruntime",
     "onnxruntime",

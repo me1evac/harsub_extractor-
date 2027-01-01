@@ -131,21 +131,29 @@ def save_session(
     video_path: str,
     config: ExtractionConfig,
     segments: list[SubtitleSegment],
+    translation_meta: dict[str, object] | None = None,
+    editor_state: dict[str, object] | None = None,
 ) -> Path:
-    """Save extraction session JSON atomically so long runs can be reviewed later."""
+    """Save extraction, translation, and editor session JSON atomically."""
     path = Path(output_path)
-    payload = {
-        "version": 1,
+    payload: dict[str, object] = {
+        "version": 2,
         "video_path": video_path,
         "config": config.to_dict(),
         "segments": [s.to_dict() for s in segments],
     }
+    if translation_meta:
+        payload["translation"] = dict(translation_meta)
+    if editor_state:
+        payload["editor"] = dict(editor_state)
     _atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
     return path
 
 
-def load_session(session_path: str | Path) -> tuple[str, ExtractionConfig, list[SubtitleSegment]]:
-    """Load and validate a previously saved extraction session JSON."""
+def load_session_full(
+    session_path: str | Path,
+) -> tuple[str, ExtractionConfig, list[SubtitleSegment], dict[str, object], dict[str, object]]:
+    """Load session JSON including translation metadata and Stage 4 editor state."""
     path = Path(session_path)
     payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
@@ -157,4 +165,18 @@ def load_session(session_path: str | Path) -> tuple[str, ExtractionConfig, list[
     video_path = str(payload.get("video_path", ""))
     config = ExtractionConfig.from_dict(raw_cfg)
     segments = [SubtitleSegment.from_dict(item) for item in raw_segs if isinstance(item, dict)]
+    tr_meta = payload.get("translation", {})
+    ed_state = payload.get("editor", {})
+    return (
+        video_path,
+        config,
+        segments,
+        tr_meta if isinstance(tr_meta, dict) else {},
+        ed_state if isinstance(ed_state, dict) else {},
+    )
+
+
+def load_session(session_path: str | Path) -> tuple[str, ExtractionConfig, list[SubtitleSegment]]:
+    """Load and validate a previously saved extraction session JSON."""
+    video_path, config, segments, _tr, _ed = load_session_full(session_path)
     return video_path, config, segments

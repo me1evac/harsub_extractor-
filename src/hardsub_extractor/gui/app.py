@@ -17,6 +17,7 @@ import sys
 import threading
 from pathlib import Path
 
+import cv2
 from PySide6.QtCore import QMimeData, QPoint, QPointF, QRectF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
@@ -48,6 +49,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSlider,
+    QSpinBox,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -58,7 +60,13 @@ from PySide6.QtWidgets import (
     QWidgetAction,
 )
 
-from ..exporters import export_srt, export_txt, format_srt_timestamp, load_session, save_session
+from ..exporters import (
+    export_srt,
+    export_txt,
+    format_srt_timestamp,
+    load_session_full,
+    save_session,
+)
 from ..i18n import Translator
 from ..models import (
     ExtractionConfig,
@@ -75,7 +83,7 @@ from ..ocr_engine import (
     RapidOCREngine,
     diagnose_enhance_decoding_full,
 )
-from ..pipeline import VideoInfo, extract_subtitles, inspect_video, read_frame_at
+from ..pipeline import VideoInfo, extract_subtitles, inspect_video, read_frame_with_cap
 from ..postprocess import merge_two_segments
 from ..translator import (
     PROVIDER_SPECS,
@@ -84,6 +92,7 @@ from ..translator import (
     TranslationSummary,
     api_key_signature,
 )
+from .editor_tab import VideoEditorTab
 from .roi_canvas import ROICanvas
 from .translate_dialog import TranslateSettingsDialog, TranslateWorker
 
@@ -957,6 +966,7 @@ class HardSubApp(QMainWindow):
         self._optimize_profile = "balanced"
         self._accuracy_mode = "balanced"
         self._script_mode = ScriptMode.AUTO
+        self._editor_max_undo = 20
         self._cached_ocr_engine: RapidOCREngine | None = None
         self._cached_ocr_key: tuple | None = None
         self._is_paused = False
@@ -964,6 +974,13 @@ class HardSubApp(QMainWindow):
 
         self._video_path = ""
         self._video_info: VideoInfo | None = None
+        self._preview_cap: cv2.VideoCapture | None = None
+        self._preview_cap_path: str = ""
+        self._scrub_pending_ms: int | None = None
+        self._scrub_timer = QTimer(self)
+        self._scrub_timer.setSingleShot(True)
+        self._scrub_timer.setInterval(20)
+        self._scrub_timer.timeout.connect(self._flush_stage1_scrub)
         self._segments: list[SubtitleSegment] = []
         self._row_to_seg_idx: list[int] = []
         self._selected_seg_idx: int | None = None
@@ -1020,6 +1037,14 @@ class HardSubApp(QMainWindow):
         self._stack.addWidget(self._build_extract_view())
         self._stack.addWidget(self._build_review_view())
         self._stack.addWidget(self._build_translate_view())
+        self._editor_tab = VideoEditorTab(
+            t_fn=self._t,
+            theme_tokens=_THEMES[self._theme],
+            on_toast=lambda ok, msg: self._tr_toast.show_msg(ok, msg),
+            max_undo=self._editor_max_undo,
+            parent=self,
+        )
+        self._stack.addWidget(self._editor_tab)
         outer.addWidget(self._stack, 1)
 
         outer.addWidget(self._build_footer())
@@ -1059,6 +1084,11 @@ class HardSubApp(QMainWindow):
         self._nav_translate_btn.setObjectName("SegBtn")
         self._nav_translate_btn.clicked.connect(lambda: self._switch_tab("translate"))
         st_l.addWidget(self._nav_translate_btn)
+
+        self._nav_editor_btn = QPushButton()
+        self._nav_editor_btn.setObjectName("SegBtn")
+        self._nav_editor_btn.clicked.connect(lambda: self._switch_tab("editor"))
+        st_l.addWidget(self._nav_editor_btn)
 
         layout.addWidget(seg_track)
         layout.addStretch(1)
@@ -1253,6 +1283,31 @@ class HardSubApp(QMainWindow):
         self._btn_opt_turbo.clicked.connect(lambda: self._set_optimize_profile("turbo"))
         opl_h.addWidget(self._btn_opt_turbo, 1)
         cl.addWidget(self._opt_profile_track)
+
+        # ── STAGE 4 EDITOR (visible only when user accesses Stage 4) ──
+        self._editor_settings_group = QWidget()
+        self._editor_settings_group.setStyleSheet("background: transparent;")
+        eg_l = QVBoxLayout(self._editor_settings_group)
+        eg_l.setContentsMargins(0, 0, 0, 0)
+        eg_l.setSpacing(10)
+        eg_l.addWidget(_divider())
+        eg_l.addWidget(_section_header("_sec_editor_lbl"))
+
+        undo_row = QHBoxLayout()
+        undo_row.setSpacing(12)
+        self._max_undo_lbl = QLabel()
+        undo_row.addWidget(self._max_undo_lbl)
+        undo_row.addStretch(1)
+        self._spin_max_undo = QSpinBox()
+        self._spin_max_undo.setRange(5, 200)
+        self._spin_max_undo.setSingleStep(5)
+        self._spin_max_undo.setFixedWidth(96)
+        self._spin_max_undo.setValue(self._editor_max_undo)
+        self._spin_max_undo.valueChanged.connect(self._on_editor_max_undo_changed)
+        undo_row.addWidget(self._spin_max_undo)
+        eg_l.addLayout(undo_row)
+        self._editor_settings_group.setVisible(False)
+        cl.addWidget(self._editor_settings_group)
 
         action = QWidgetAction(self._settings_menu)
         action.setDefaultWidget(card)
@@ -2093,10 +2148,12 @@ class HardSubApp(QMainWindow):
             self._nav_extract_btn.setObjectName("SegBtn")
             self._nav_review_btn.setObjectName("SegBtn")
             self._nav_translate_btn.setObjectName("SegBtnActive")
+            self._nav_editor_btn.setObjectName("SegBtn")
             self._footer_right.setText(self._t("footer_translate_right"))
             self._repolish(self._nav_extract_btn)
             self._repolish(self._nav_review_btn)
             self._repolish(self._nav_translate_btn)
+            self._repolish(self._nav_editor_btn)
             self._refresh_translate_table()
             self._update_translate_api_ui()
             if self._open_translate_settings(gate_mode=True) != QDialog.DialogCode.Accepted or not self._has_verified_translation_api():
@@ -2112,25 +2169,49 @@ class HardSubApp(QMainWindow):
             self._nav_extract_btn.setObjectName("SegBtnActive")
             self._nav_review_btn.setObjectName("SegBtn")
             self._nav_translate_btn.setObjectName("SegBtn")
+            self._nav_editor_btn.setObjectName("SegBtn")
             self._footer_right.setText(self._t("footer_extract_right"))
         elif name == "translate":
             self._stack.setCurrentIndex(2)
             self._nav_translate_btn.setObjectName("SegBtnActive")
             self._nav_extract_btn.setObjectName("SegBtn")
             self._nav_review_btn.setObjectName("SegBtn")
+            self._nav_editor_btn.setObjectName("SegBtn")
             self._footer_right.setText(self._t("footer_translate_right"))
             self._refresh_translate_table()
             self._update_translate_api_ui()
+        elif name == "editor":
+            self._stack.setCurrentIndex(3)
+            self._nav_editor_btn.setObjectName("SegBtnActive")
+            self._nav_extract_btn.setObjectName("SegBtn")
+            self._nav_review_btn.setObjectName("SegBtn")
+            self._nav_translate_btn.setObjectName("SegBtn")
+            self._footer_right.setText(self._t("footer_editor_right"))
+            self._sync_editor_session()
         else:
             self._stack.setCurrentIndex(1)
             self._nav_review_btn.setObjectName("SegBtnActive")
             self._nav_extract_btn.setObjectName("SegBtn")
             self._nav_translate_btn.setObjectName("SegBtn")
+            self._nav_editor_btn.setObjectName("SegBtn")
             self._footer_right.setText(self._t("footer_review_right"))
         self._repolish(self._nav_extract_btn)
         self._repolish(self._nav_review_btn)
         self._repolish(self._nav_translate_btn)
+        self._repolish(self._nav_editor_btn)
+        self._editor_settings_group.setVisible(self._active_tab == "editor")
         self._update_footer_left()
+
+    def _sync_editor_session(self) -> None:
+        info = self._video_info
+        self._editor_tab.sync_from_session(
+            video_path=self._video_path,
+            width=info.width if info is not None else 1920,
+            height=info.height if info is not None else 1080,
+            fps=info.fps if info is not None else 30.0,
+            duration_ms=info.duration_ms if info is not None else 0,
+            segments=self._segments,
+        )
 
     def _set_filter(self, mode: str) -> None:
         self._filter_mode = mode
@@ -2196,6 +2277,13 @@ class HardSubApp(QMainWindow):
                 for k, v in raw_avail.items()
                 if str(k) and isinstance(v, list)
             }
+        saved_max_undo = data.get("editor_max_undo")
+        if isinstance(saved_max_undo, (int, float)):
+            self._editor_max_undo = max(5, min(200, int(saved_max_undo)))
+            self._spin_max_undo.blockSignals(True)
+            self._spin_max_undo.setValue(self._editor_max_undo)
+            self._spin_max_undo.blockSignals(False)
+            self._editor_tab.set_max_undo(self._editor_max_undo)
         self._update_optimize_buttons()
         self._update_accuracy_buttons()
         self._update_script_buttons()
@@ -2225,6 +2313,7 @@ class HardSubApp(QMainWindow):
                         "translation_api_keys": self._tr_keys,
                         "translation_verified_sigs": self._tr_verified_sigs,
                         "translation_available_models": self._tr_available_models,
+                        "editor_max_undo": self._editor_max_undo,
                     },
                     indent=2,
                 ),
@@ -2232,6 +2321,11 @@ class HardSubApp(QMainWindow):
             )
         except Exception:
             pass
+
+    def _on_editor_max_undo_changed(self, value: int) -> None:
+        self._editor_max_undo = max(5, min(200, int(value)))
+        self._editor_tab.set_max_undo(self._editor_max_undo)
+        self._save_local_settings()
 
     def _set_accuracy_mode(self, mode: str) -> None:
         if mode in ("fast", "balanced", "accurate"):
@@ -2457,6 +2551,7 @@ class HardSubApp(QMainWindow):
         self._nav_extract_btn.setText(f"1  {self._t('tab_extract')}")
         self._nav_review_btn.setText(f"2  {self._t('tab_review')}")
         self._nav_translate_btn.setText(f"3  {self._t('tab_translate')}")
+        self._nav_editor_btn.setText(f"4  {self._t('tab_editor')}".replace("&", "&&"))
         self._btn_session.setText(f" {self._t('session_btn')}")
         self._act_open_session.setText(self._t("open_session"))
         self._act_save_session.setText(self._t("save_session"))
@@ -2498,6 +2593,10 @@ class HardSubApp(QMainWindow):
         self._btn_script_simp.setText(self._t("script_simp"))
         self._btn_script_trad.setText(self._t("script_trad"))
         self._update_script_buttons()
+        self._sec_editor_lbl.setText(self._t("settings_sec_editor"))
+        self._max_undo_lbl.setText(self._t("ed_max_undo_label"))
+        self._max_undo_lbl.setToolTip(self._t("ed_max_undo_hint"))
+        self._spin_max_undo.setToolTip(self._t("ed_max_undo_hint"))
 
         # Extract screen
         self._extract_title_lbl.setText(self._t("extract_title"))
@@ -2589,6 +2688,8 @@ class HardSubApp(QMainWindow):
             self._footer_right.setText(self._t("footer_extract_right"))
         elif self._active_tab == "translate":
             self._footer_right.setText(self._t("footer_translate_right"))
+        elif self._active_tab == "editor":
+            self._footer_right.setText(self._t("footer_editor_right"))
         else:
             self._footer_right.setText(self._t("footer_review_right"))
         self._update_footer_left()
@@ -2676,17 +2777,30 @@ class HardSubApp(QMainWindow):
 
     def _on_scrub_change(self, value: int) -> None:
         if self._video_path:
-            self._show_preview_at(int(value))
+            ms = int(value)
+            self._scrub_time_lbl.setText(_format_duration_short(ms))
+            self._scrub_pending_ms = ms
+            if not self._scrub_timer.isActive():
+                self._scrub_timer.start()
+
+    def _flush_stage1_scrub(self) -> None:
+        if self._scrub_pending_ms is not None:
+            ms = self._scrub_pending_ms
+            self._scrub_pending_ms = None
+            self._show_preview_at(ms)
 
     def _show_preview_at(self, timestamp_ms: int) -> None:
         if not self._video_path:
             return
         self._scrub_time_lbl.setText(_format_duration_short(timestamp_ms))
-        try:
-            frame = read_frame_at(self._video_path, timestamp_ms)
-        except Exception:
-            return
-        self._roi_canvas.set_frame(frame)
+        if self._preview_cap is None or self._preview_cap_path != self._video_path:
+            if self._preview_cap is not None:
+                self._preview_cap.release()
+            self._preview_cap = cv2.VideoCapture(self._video_path)
+            self._preview_cap_path = self._video_path
+        frame = read_frame_with_cap(self._preview_cap, timestamp_ms)
+        if frame is not None:
+            self._roi_canvas.set_frame(frame)
 
     # ------------------------------------------------------------------ Extraction
     def _build_config(self) -> ExtractionConfig:
@@ -3187,6 +3301,11 @@ class HardSubApp(QMainWindow):
                     video_path=self._video_path,
                     config=self._build_config(),
                     segments=self._segments,
+                    translation_meta={
+                        "provider": self._tr_provider.value,
+                        "model": self._current_tr_model(),
+                    },
+                    editor_state=self._editor_tab._project.export_state_dict(),
                 )
             except Exception as exc:
                 QMessageBox.critical(self, self._t("dlg_extract_error"), str(exc))
@@ -3206,7 +3325,7 @@ class HardSubApp(QMainWindow):
         if not path:
             return
         try:
-            video_path, config, segments = load_session(path)
+            video_path, config, segments, tr_meta, ed_state = load_session_full(path)
         except Exception as exc:
             QMessageBox.critical(self, self._t("dlg_load_error"), str(exc))
             return
@@ -3235,9 +3354,32 @@ class HardSubApp(QMainWindow):
         self._merge_undo_stack = []
         self._segments = cleaned
         self._tr_selected_seg_idx = None
+        if isinstance(tr_meta, dict):
+            prov_val = tr_meta.get("provider")
+            if isinstance(prov_val, str):
+                try:
+                    self._tr_provider = TranslationProvider(prov_val)
+                except ValueError:
+                    pass
+            model_val = tr_meta.get("model")
+            if isinstance(model_val, str) and model_val.strip():
+                self._tr_models[self._tr_provider.value] = model_val.strip()
+
         self._refresh_table()
         self._refresh_translate_table()
-        self._switch_tab("review")
+        self._update_translate_api_ui()
+        self._sync_editor_session()
+        if ed_state:
+            self._editor_tab._project.apply_state_dict(ed_state)
+            self._editor_tab._refresh_asset_list()
+            self._editor_tab._sync_mask_controls()
+            self._editor_tab._timeline.update()
+
+        has_translations = any((s.translated_text or "").strip() for s in self._segments)
+        if has_translations and self._has_verified_translation_api():
+            self._switch_tab("translate")
+        else:
+            self._switch_tab("review")
 
     # ------------------------------------------------------------------ Translate Screen (Approved Only)
     def _current_tr_model(self) -> str:
@@ -3612,6 +3754,10 @@ class HardSubApp(QMainWindow):
             self._enhance_worker.wait(3000)
         if self._tr_worker is not None and self._tr_worker.isRunning():
             self._tr_worker.wait(3000)
+        self._editor_tab.cleanup()
+        if self._preview_cap is not None:
+            self._preview_cap.release()
+            self._preview_cap = None
         event.accept()
 
 

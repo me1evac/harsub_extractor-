@@ -6,6 +6,7 @@ from hardsub_extractor.exporters import (
     format_srt_timestamp,
     format_txt_timestamp,
     load_session,
+    load_session_full,
     save_session,
 )
 from hardsub_extractor.models import (
@@ -78,7 +79,18 @@ def test_bilingual_and_translated_srt_export_and_session_roundtrip(tmp_path):
         video_path="ep2.mp4",
         config=ExtractionConfig(),
         segments=segs,
+        translation_meta={"provider": "openrouter", "model": "google/gemini-2.5-flash"},
+        editor_state={
+            "masks": [{"name": "Mask 1", "x": 0.1, "y": 0.8, "w": 0.8, "h": 0.15, "has_blur": True}],
+            "subtitle_style": {"font_size": 52, "fill_color": "#ffff00"},
+        },
     )
     _, _, loaded = load_session(sess)
     assert loaded[0].translated_text == "Cái gì?"
     assert loaded[1].translated_text == "Ngươi giết Tiểu sư đệ rồi sao?"
+
+    _, _, loaded2, tr_meta, ed_state = load_session_full(sess)
+    assert len(loaded2) == 2
+    assert tr_meta == {"provider": "openrouter", "model": "google/gemini-2.5-flash"}
+    assert ed_state["masks"][0]["has_blur"] is True
+    assert ed_state["subtitle_style"]["font_size"] == 52
