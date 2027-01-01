@@ -18,11 +18,92 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .models import SubtitleSegment
+from .models import ReviewStatus, SubtitleSegment
 from .pipeline import find_ffmpeg
 
 _CACHE_ROOT = Path(__file__).resolve().parents[2] / ".hardsub_cache"
 _ENCODER_PROBE_CACHE: dict[str, list[str]] = {}
+
+VIDEO_EXTENSIONS = frozenset({".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v", ".ts", ".wmv"})
+AUDIO_EXTENSIONS = frozenset({".mp3", ".wav", ".aac", ".m4a", ".ogg", ".flac", ".wma", ".opus"})
+SUBTITLE_EXTENSIONS = frozenset({".srt"})
+
+_FFMPEG_DUR_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_FFMPEG_AUD_RE = re.compile(r"Stream\s+#[^\n]*Audio:")
+_SRT_TS_RE = re.compile(
+    r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})"
+)
+
+
+def classify_media_file(path: str | Path) -> str | None:
+    """Return 'video', 'audio', 'subtitles', or None for unsupported files."""
+    ext = Path(path).suffix.lower()
+    if ext in VIDEO_EXTENSIONS:
+        return "video"
+    if ext in AUDIO_EXTENSIONS:
+        return "audio"
+    if ext in SUBTITLE_EXTENSIONS:
+        return "subtitles"
+    return None
+
+
+def probe_media_info(path: str | Path) -> tuple[int, bool]:
+    """Return `(duration_ms, has_audio)` using FFmpeg, falling back to `(0, False)`."""
+    exe = find_ffmpeg()
+    if not exe:
+        return 0, False
+    try:
+        proc = subprocess.run(
+            [exe, "-hide_banner", "-i", str(path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        info = proc.stderr or proc.stdout or ""
+    except Exception:
+        return 0, False
+    dur_ms = 0
+    m_dur = _FFMPEG_DUR_RE.search(info)
+    if m_dur:
+        hh, mm, ss = int(m_dur.group(1)), int(m_dur.group(2)), float(m_dur.group(3))
+        dur_ms = max(0, int(round(((hh * 3600) + (mm * 60) + ss) * 1000.0)))
+    has_audio = bool(_FFMPEG_AUD_RE.search(info))
+    return dur_ms, has_audio
+
+
+def parse_srt_segments(path: str | Path) -> list[SubtitleSegment]:
+    """Parse an external `.srt` file into Approved SubtitleSegments for standalone editing."""
+    raw = Path(path).read_text(encoding="utf-8-sig", errors="replace")
+    blocks = re.split(r"\r?\n\s*\r?\n", raw.strip())
+    segments: list[SubtitleSegment] = []
+    for block in blocks:
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        ts_idx = next((i for i, ln in enumerate(lines) if _SRT_TS_RE.search(ln)), -1)
+        if ts_idx < 0:
+            continue
+        m = _SRT_TS_RE.search(lines[ts_idx])
+        assert m is not None
+        h1, m1, s1, ms1, h2, m2, s2, ms2 = (int(m.group(i)) for i in range(1, 9))
+        start_ms = ((h1 * 3600 + m1 * 60 + s1) * 1000) + ms1
+        end_ms = ((h2 * 3600 + m2 * 60 + s2) * 1000) + ms2
+        text = "\n".join(lines[ts_idx + 1 :]).strip()
+        if not text or end_ms <= start_ms:
+            continue
+        segments.append(
+            SubtitleSegment(
+                index=len(segments) + 1,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                text=text,
+                confidence=1.0,
+                status=ReviewStatus.APPROVED,
+                translated_text=text,
+            )
+        )
+    return segments
 
 
 @dataclass(slots=True)
@@ -274,6 +355,7 @@ class VideoEditorProject:
     video_duration_ms: int = 0
     proxy_path: str = ""
     use_proxy: bool = True
+    video_assets: list[str] = field(default_factory=list)
     audio_assets: list[str] = field(default_factory=list)
     clips: list[TimelineClip] = field(default_factory=list)
     masks: list[BlurMask] = field(default_factory=list)
@@ -307,6 +389,7 @@ class VideoEditorProject:
     def export_state_dict(self) -> dict[str, object]:
         return {
             "use_proxy": self.use_proxy,
+            "video_assets": list(self.video_assets),
             "audio_assets": list(self.audio_assets),
             "clips": [c.to_dict() for c in self.clips],
             "masks": [m.to_dict() for m in self.masks],
@@ -319,6 +402,9 @@ class VideoEditorProject:
         if not isinstance(data, dict) or not data:
             return
         self.use_proxy = bool(data.get("use_proxy", self.use_proxy))
+        raw_video = data.get("video_assets")
+        if isinstance(raw_video, list):
+            self.video_assets = [str(p) for p in raw_video if isinstance(p, str)]
         raw_audio = data.get("audio_assets")
         if isinstance(raw_audio, list):
             self.audio_assets = [str(p) for p in raw_audio if isinstance(p, str)]

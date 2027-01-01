@@ -11,6 +11,7 @@ src_dir = os.path.join(project_dir, "src")
 
 datas = [
     (os.path.join(project_dir, "locales"), "locales"),
+    (os.path.join(src_dir, "capcut_tts_api", "Voice.json"), "capcut_tts_api"),
 ]
 configs_local = os.path.join(project_dir, "configs")
 if os.path.isdir(configs_local):
@@ -29,6 +30,7 @@ hiddenimports = [
     "hardsub_extractor.gui.export_dialog",
     "hardsub_extractor.gui.roi_canvas",
     "hardsub_extractor.gui.translate_dialog",
+    "hardsub_extractor.gui.tts_dialog",
     "hardsub_extractor.i18n",
     "hardsub_extractor.models",
     "hardsub_extractor.ocr_engine",
@@ -36,8 +38,20 @@ hiddenimports = [
     "hardsub_extractor.postprocess",
     "hardsub_extractor.preprocessing",
     "hardsub_extractor.translator",
+    "hardsub_extractor.tts_sync",
     "hardsub_extractor.video_editor",
     "hardsub_extractor.exporters",
+    "capcut_tts_api",
+    "capcut_tts_api.action",
+    "capcut_tts_api.client",
+    "capcut_tts_api.config",
+    "capcut_tts_api.exceptions",
+    "capcut_tts_api.models",
+    "capcut_tts_api.signer",
+    "capcut_tts_api.timeline",
+    "capcut_tts_api.uploader",
+    "requests",
+    "certifi",
     "rapidocr_onnxruntime",
     "onnxruntime",
     "onnxruntime.capi._pybind_state",

@@ -50,19 +50,38 @@ from PySide6.QtWidgets import (
 )
 
 from ..models import ReviewStatus, SubtitleSegment
+from ..pipeline import inspect_video
+from ..tts_sync import TTSResult
 from ..video_editor import (
     AudioPreviewPlayer,
     BlurMask,
     TimelineClip,
     VideoEditorProject,
     build_audio_preview_wav,
+    classify_media_file,
     generate_proxy_video,
+    parse_srt_segments,
+    probe_media_info,
     render_masks_on_frame,
 )
 from .export_dialog import ExportVideoDialog
+from .tts_dialog import TTSOptionsDialog
 
 _MIME_ASSET = "application/x-harsub-asset"
 _MIME_EFFECT = "application/x-harsub-effect"
+
+
+def _extract_supported_drop_paths(mime: Any) -> list[str]:
+    if mime is None or not mime.hasUrls():
+        return []
+    paths: list[str] = []
+    for url in mime.urls():
+        if not url.isLocalFile():
+            continue
+        p = url.toLocalFile()
+        if p and Path(p).is_file() and classify_media_file(p) is not None:
+            paths.append(str(Path(p)))
+    return paths
 
 
 def _fmt_timecode(ms: int, fps: float = 30.0) -> str:
@@ -106,7 +125,14 @@ class _AudioMixWorker(QThread):
 
 
 class _DraggableAssetList(QListWidget):
-    """Project Bin list that drags JSON asset descriptors to the Timeline."""
+    """Project Bin list that drags JSON asset descriptors to the Timeline and accepts OS file drops."""
+
+    external_files_dropped = Signal(list)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
 
     def startDrag(self, supportedActions: Qt.DropAction) -> None:  # noqa: N802
         item = self.currentItem()
@@ -122,6 +148,26 @@ class _DraggableAssetList(QListWidget):
         drag = QDrag(self)
         drag.setMimeData(mime)
         drag.exec(Qt.DropAction.CopyAction)
+
+    def dragEnterEvent(self, event: Any) -> None:  # noqa: N802
+        if _extract_supported_drop_paths(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dragMoveEvent(self, event: Any) -> None:  # noqa: N802
+        if _extract_supported_drop_paths(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dropEvent(self, event: Any) -> None:  # noqa: N802
+        paths = _extract_supported_drop_paths(event.mimeData())
+        if paths:
+            self.external_files_dropped.emit(paths)
+            event.acceptProposedAction()
+            return
+        event.ignore()
 
 
 class _DraggableEffectList(QListWidget):
@@ -153,6 +199,7 @@ class _ProgramCanvas(QWidget):
     effect_dropped_on_mask = Signal(str, str)
     text_moved = Signal(float, float)
     draw_mask_created = Signal(float, float, float, float)
+    external_files_dropped = Signal(list)
 
     def __init__(self, project: VideoEditorProject, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -453,10 +500,15 @@ class _ProgramCanvas(QWidget):
         self.update()
 
     def dragEnterEvent(self, event: Any) -> None:  # noqa: N802
-        if event.mimeData().hasFormat(_MIME_EFFECT):
+        if event.mimeData().hasFormat(_MIME_EFFECT) or _extract_supported_drop_paths(event.mimeData()):
             event.acceptProposedAction()
 
     def dropEvent(self, event: Any) -> None:  # noqa: N802
+        ext_paths = _extract_supported_drop_paths(event.mimeData())
+        if ext_paths:
+            self.external_files_dropped.emit(ext_paths)
+            event.acceptProposedAction()
+            return
         if not event.mimeData().hasFormat(_MIME_EFFECT):
             return
         eff_id = bytes(event.mimeData().data(_MIME_EFFECT)).decode("utf-8")
@@ -484,19 +536,27 @@ class _TimelineCanvas(QWidget):
     other_layer_selected = Signal()
     delete_mask_requested = Signal(str)
     delete_clip_requested = Signal(str)
+    tts_requested = Signal()
     mask_timing_changed = Signal(str)
     timeline_changed = Signal()
     asset_dropped = Signal(dict, str, int)
     effect_dropped = Signal(str, str)
+    external_files_dropped = Signal(list, str, int)
 
     _BASE_TRACKS = ("T1", "V1", "A1", "A2")
     _RULER_H = 24
     _ROW_H = 30
     _HEADER_W = 114
 
-    def __init__(self, project: VideoEditorProject, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        project: VideoEditorProject,
+        tts_label_fn: Callable[[], str] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._project = project
+        self._tts_label_fn = tts_label_fn
         self._playhead_ms: int = 0
         self._zoom: float = 1.0
         self._snap: bool = True
@@ -810,6 +870,16 @@ class _TimelineCanvas(QWidget):
             )
             menu.addAction(act_del)
         elif target_clip is not None:
+            if target_clip.track == "T1":
+                tts_label = (
+                    self._tts_label_fn()
+                    if self._tts_label_fn is not None
+                    else "Text to Speech"
+                )
+                act_tts = QAction(tts_label, menu)
+                act_tts.triggered.connect(lambda _=False: self.tts_requested.emit())
+                menu.addAction(act_tts)
+                menu.addSeparator()
             act_del = QAction(
                 f"Delete Layer ({target_clip.track} · {target_clip.label or 'Clip'})", menu
             )
@@ -892,12 +962,31 @@ class _TimelineCanvas(QWidget):
         self._drag_mask_id = None
 
     def dragEnterEvent(self, event: Any) -> None:  # noqa: N802
-        if event.mimeData().hasFormat(_MIME_ASSET) or event.mimeData().hasFormat(_MIME_EFFECT):
+        if (
+            event.mimeData().hasFormat(_MIME_ASSET)
+            or event.mimeData().hasFormat(_MIME_EFFECT)
+            or _extract_supported_drop_paths(event.mimeData())
+        ):
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event: Any) -> None:  # noqa: N802
+        if (
+            event.mimeData().hasFormat(_MIME_ASSET)
+            or event.mimeData().hasFormat(_MIME_EFFECT)
+            or _extract_supported_drop_paths(event.mimeData())
+        ):
             event.acceptProposedAction()
 
     def dropEvent(self, event: Any) -> None:  # noqa: N802
         pos = event.position()
         row = self._row_at_y(pos.y())
+        ext_paths = _extract_supported_drop_paths(event.mimeData())
+        if ext_paths:
+            drop_ms = self._snap_ms(self._x_to_ms(pos.x()))
+            track = row[1] if (row is not None and row[0] == "track") else ""
+            self.external_files_dropped.emit(ext_paths, track, drop_ms)
+            event.acceptProposedAction()
+            return
         if event.mimeData().hasFormat(_MIME_EFFECT):
             eff_id = bytes(event.mimeData().data(_MIME_EFFECT)).decode("utf-8")
             target_mask_id = row[1].mask_id if (row is not None and row[0] == "mask") else ""
@@ -944,6 +1033,7 @@ class VideoEditorTab(QWidget):
         self._scrub_timer.timeout.connect(self._flush_scrub_seek)
         self._playing = False
         self._playhead_ms = 0
+        self._last_session_video_path: str = ""
         self._selected_mask_id: str | None = None
         self._selected_audio_clip_id: str | None = None
         self._active_layer_kind: str | None = None  # "mask" | "text" | "audio" | None
@@ -1044,6 +1134,9 @@ class VideoEditorTab(QWidget):
         self._monitor.effect_dropped_on_mask.connect(self._apply_effect_to_mask)
         self._monitor.text_moved.connect(self._on_canvas_text_moved)
         self._monitor.draw_mask_created.connect(self._add_mask_rect)
+        self._monitor.external_files_dropped.connect(
+            lambda paths: self.import_media_files(paths, auto_place=True, replace_existing=True)
+        )
         rl.addWidget(self._monitor, 1)
 
         trans = QHBoxLayout()
@@ -1112,10 +1205,14 @@ class VideoEditorTab(QWidget):
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        self._timeline = _TimelineCanvas(self._project)
+        self._timeline = _TimelineCanvas(
+            self._project,
+            tts_label_fn=lambda: self._t("ed_tts_action"),
+        )
         self._timeline.interaction_started.connect(self._push_undo_snapshot)
         self._timeline.playhead_moved.connect(self._on_timeline_playhead_moved)
         self._timeline.asset_dropped.connect(self._on_asset_dropped)
+        self._timeline.external_files_dropped.connect(self._on_external_timeline_drop)
         self._timeline.effect_dropped.connect(self._on_timeline_effect_dropped)
         self._timeline.mask_selected.connect(self._on_mask_layer_selected)
         self._timeline.text_layer_selected.connect(self._on_text_layer_selected)
@@ -1123,6 +1220,7 @@ class VideoEditorTab(QWidget):
         self._timeline.other_layer_selected.connect(self._on_other_layer_selected)
         self._timeline.delete_mask_requested.connect(self._delete_mask_by_id)
         self._timeline.delete_clip_requested.connect(self._delete_clip_by_id)
+        self._timeline.tts_requested.connect(self._open_tts_dialog)
         self._timeline.mask_timing_changed.connect(self._on_timeline_mask_timing_changed)
         self._timeline.timeline_changed.connect(self._on_timeline_modified)
         scroll.setWidget(self._timeline)
@@ -1138,18 +1236,22 @@ class VideoEditorTab(QWidget):
         lay.setContentsMargins(10, 8, 10, 10)
         lay.setSpacing(8)
         top = QHBoxLayout()
-        hint = QLabel("Drag Video / Translated SRT / Audio to Timeline")
+        hint = QLabel(self._t("ed_project_hint"))
         hint.setObjectName("Muted")
         hint.setWordWrap(True)
         top.addWidget(hint, 1)
-        btn_imp = QPushButton("+ Import Audio")
-        btn_imp.clicked.connect(self._import_audio)
-        top.addWidget(btn_imp)
+        self._btn_add_media = QPushButton("+")
+        self._btn_add_media.setFixedSize(32, 28)
+        self._btn_add_media.setToolTip(self._t("ed_add_media_tip"))
+        self._btn_add_media.clicked.connect(self._import_media)
+        top.addWidget(self._btn_add_media)
         lay.addLayout(top)
 
         self._asset_list = _DraggableAssetList()
-        self._asset_list.setDragEnabled(True)
         self._asset_list.itemDoubleClicked.connect(self._on_asset_double_clicked)
+        self._asset_list.external_files_dropped.connect(
+            lambda paths: self.import_media_files(paths, auto_place=True, replace_existing=False)
+        )
         lay.addWidget(self._asset_list, 1)
         return w
 
@@ -1673,22 +1775,26 @@ class VideoEditorTab(QWidget):
         duration_ms: int,
         segments: list[SubtitleSegment],
     ) -> None:
-        """Load the current session video and approved translated subtitles into Stage 4."""
-        video_changed = video_path != self._project.video_path
-        self._project.video_path = video_path
-        if width > 0:
-            self._project.video_width = width
-        if height > 0:
-            self._project.video_height = height
-        if fps > 0:
-            self._project.video_fps = fps
-        if duration_ms > 0:
-            self._project.video_duration_ms = duration_ms
-        self._project.subtitles = [
-            s for s in segments if s.status == ReviewStatus.APPROVED
-        ]
+        """Load session video/subtitles when available without wiping standalone editor media."""
+        approved = [s for s in segments if s.status == ReviewStatus.APPROVED]
+        if approved:
+            self._project.subtitles = approved
+        elif not self._project.subtitles and not self._project.video_path:
+            self._project.subtitles = []
 
-        if video_changed and video_path:
+        video_changed = bool(video_path) and (video_path != self._last_session_video_path)
+        if video_changed:
+            self._last_session_video_path = video_path
+            self._project.video_path = video_path
+            if width > 0:
+                self._project.video_width = width
+            if height > 0:
+                self._project.video_height = height
+            if fps > 0:
+                self._project.video_fps = fps
+            if duration_ms > 0:
+                self._project.video_duration_ms = duration_ms
+            self._register_unique_asset(self._project.video_assets, video_path)
             self._project.proxy_path = ""
             self._project.clips = [
                 TimelineClip(
@@ -1732,14 +1838,29 @@ class VideoEditorTab(QWidget):
         self._seek_ms(self._playhead_ms)
         self._timeline.update()
 
+    @staticmethod
+    def _register_unique_asset(bucket: list[str], path: str) -> None:
+        if not path:
+            return
+        norm = str(Path(path).resolve()).lower()
+        if not any(str(Path(existing).resolve()).lower() == norm for existing in bucket):
+            bucket.append(path)
+
     def _refresh_asset_list(self) -> None:
         self._asset_list.clear()
         if self._project.video_path:
-            vp = Path(self._project.video_path)
-            it = QListWidgetItem(f"[VID] {vp.name} ({self._project.video_width}×{self._project.video_height})")
+            self._register_unique_asset(self._project.video_assets, self._project.video_path)
+        for vp_str in self._project.video_assets:
+            vp = Path(vp_str)
+            dims = (
+                f" ({self._project.video_width}×{self._project.video_height})"
+                if vp_str == self._project.video_path
+                else ""
+            )
+            it = QListWidgetItem(f"[VID] {vp.name}{dims}")
             it.setData(
                 Qt.ItemDataRole.UserRole,
-                {"kind": "video", "path": self._project.video_path, "label": vp.name},
+                {"kind": "video", "path": vp_str, "label": vp.name},
             )
             self._asset_list.addItem(it)
 
@@ -1760,22 +1881,178 @@ class VideoEditorTab(QWidget):
             )
             self._asset_list.addItem(it_a)
 
-    def _import_audio(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
+    def _import_media(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
             self,
-            "Import Audio",
+            self._t("ed_import_media_title"),
             "",
-            "Audio Files (*.mp3 *.wav *.aac *.m4a *.ogg *.flac)",
+            (
+                "Media Files (*.mp4 *.mkv *.mov *.avi *.webm *.flv *.m4v *.ts *.wmv "
+                "*.mp3 *.wav *.aac *.m4a *.ogg *.flac *.wma *.opus *.srt);;"
+                "Video Files (*.mp4 *.mkv *.mov *.avi *.webm *.flv *.m4v *.ts *.wmv);;"
+                "Audio Files (*.mp3 *.wav *.aac *.m4a *.ogg *.flac *.wma *.opus);;"
+                "Subtitles (*.srt)"
+            ),
         )
-        if not path:
+        if paths:
+            self.import_media_files(paths, auto_place=True, replace_existing=True)
+
+    def _import_audio(self) -> None:
+        self._import_media()
+
+    def _load_video_source(self, path: str, *, start_ms: int = 0) -> None:
+        info = inspect_video(path)
+        ff_dur, has_audio = probe_media_info(path)
+        dur = max(1000, info.duration_ms or ff_dur or 5000)
+
+        self._register_unique_asset(self._project.video_assets, path)
+        if path != self._project.video_path:
+            self._project.proxy_path = ""
+        self._project.video_path = path
+        if info.width > 0:
+            self._project.video_width = info.width
+        if info.height > 0:
+            self._project.video_height = info.height
+        if info.fps > 0:
+            self._project.video_fps = info.fps
+        self._project.video_duration_ms = dur
+
+        v_name = Path(path).name
+        self._project.clips = [c for c in self._project.clips if c.track not in ("V1", "A1")]
+        self._project.clips.append(
+            TimelineClip(
+                track="V1",
+                label=v_name,
+                source_path=path,
+                start_ms=start_ms,
+                duration_ms=dur,
+                source_duration_ms=dur,
+            )
+        )
+        # Keep A1 paired when video carries an audio stream (or ffmpeg wasn't found during probe).
+        if has_audio or ff_dur == 0:
+            self._project.clips.append(
+                TimelineClip(
+                    track="A1",
+                    label=f"{v_name} (Orig)",
+                    source_path=path,
+                    start_ms=start_ms,
+                    duration_ms=dur,
+                    source_duration_ms=dur,
+                )
+            )
+        self._open_video_capture()
+        self._start_proxy_build()
+
+    def _add_audio_source(
+        self, path: str, *, track: str = "A2", start_ms: int = 0, place_clip: bool = True
+    ) -> None:
+        self._register_unique_asset(self._project.audio_assets, path)
+        if not place_clip:
             return
-        if path not in self._project.audio_assets:
-            self._project.audio_assets.append(path)
+        dur_ms, _ = probe_media_info(path)
+        dur = max(1000, dur_ms or self._project.video_duration_ms or 5000)
+        new_clip = TimelineClip(
+            track="A2" if track not in ("A1", "A2") else track,
+            label=Path(path).name,
+            source_path=path,
+            start_ms=start_ms,
+            duration_ms=dur,
+            source_duration_ms=dur,
+        )
+        self._project.clips.append(new_clip)
+        self._selected_audio_clip_id = new_clip.clip_id
+        self._active_layer_kind = "audio"
+        self._sync_audio_controls()
+        self._apply_layer_tab_rules(auto_switch=True)
+
+    def _add_srt_source(
+        self, path: str, *, start_ms: int = 0, place_clip: bool = True
+    ) -> None:
+        segs = parse_srt_segments(path)
+        if not segs:
+            raise ValueError(f"No valid subtitles in {path}")
+        self._project.subtitles = segs
+        if not place_clip:
+            return
+        dur = max(1000, segs[-1].end_ms, self._project.video_duration_ms or 5000)
+        self._project.clips = [c for c in self._project.clips if c.track != "T1"]
+        self._project.clips.append(
+            TimelineClip(
+                track="T1",
+                label=Path(path).name,
+                source_path=path,
+                start_ms=start_ms,
+                duration_ms=dur,
+                source_duration_ms=dur,
+            )
+        )
+        self._active_layer_kind = "text"
+        self._apply_layer_tab_rules(auto_switch=True)
+
+    def import_media_files(
+        self,
+        paths: list[str],
+        *,
+        auto_place: bool = True,
+        replace_existing: bool = True,
+        target_track: str = "",
+        drop_ms: int = 0,
+    ) -> None:
+        """Import external video, audio, or SRT files into Stage 4 standalone editor."""
+        if not paths:
+            return
+        self._push_undo_snapshot()
+        added_names: list[str] = []
+        first_video_placed = False
+
+        for raw in paths:
+            kind = classify_media_file(raw)
+            if kind is None:
+                continue
+            try:
+                if kind == "video":
+                    self._register_unique_asset(self._project.video_assets, raw)
+                    has_v1 = self._project.active_video_clip() is not None
+                    if auto_place and not first_video_placed and (not has_v1 or replace_existing):
+                        self._load_video_source(raw, start_ms=max(0, drop_ms))
+                        first_video_placed = True
+                elif kind == "audio":
+                    has_a2 = any(c.track == "A2" for c in self._project.clips)
+                    tr = target_track if target_track in ("A1", "A2") else "A2"
+                    should_place = auto_place and (replace_existing or not has_a2)
+                    self._add_audio_source(raw, track=tr, start_ms=max(0, drop_ms), place_clip=should_place)
+                elif kind == "subtitles":
+                    has_t1 = self._project.active_subtitle_clip() is not None
+                    self._add_srt_source(
+                        raw,
+                        start_ms=max(0, drop_ms),
+                        place_clip=auto_place and (replace_existing or not has_t1),
+                    )
+                added_names.append(Path(raw).name)
+            except Exception:
+                if self._on_toast is not None:
+                    self._on_toast(
+                        False,
+                        self._t("ed_import_err_toast").format(name=Path(raw).name),
+                    )
+
         self._refresh_asset_list()
-        self._on_asset_dropped(
-            {"kind": "audio", "path": path, "label": Path(path).name},
-            "A2",
-            0,
+        self._on_timeline_modified()
+        self._baseline_snap = self._capture_snapshot()
+        if added_names and self._on_toast is not None:
+            self._on_toast(
+                True,
+                self._t("ed_imported_toast").format(name=", ".join(added_names)),
+            )
+
+    def _on_external_timeline_drop(self, paths: list[str], track: str, drop_ms: int) -> None:
+        self.import_media_files(
+            paths,
+            auto_place=True,
+            replace_existing=True,
+            target_track=track,
+            drop_ms=drop_ms,
         )
 
     def _on_asset_double_clicked(self, item: QListWidgetItem) -> None:
@@ -1783,7 +2060,7 @@ class VideoEditorTab(QWidget):
         if isinstance(payload, dict):
             kind = payload.get("kind", "")
             tr = "T1" if kind == "subtitles" else ("A2" if kind == "audio" else "V1")
-            self._on_asset_dropped(payload, tr, self._playhead_ms)
+            self._on_asset_dropped(payload, tr, 0 if kind == "video" else self._playhead_ms)
 
     def _on_asset_dropped(self, payload: dict[str, Any], track: str, start_ms: int) -> None:
         self._push_undo_snapshot()
@@ -1806,31 +2083,24 @@ class VideoEditorTab(QWidget):
             self._active_layer_kind = "text"
             self._apply_layer_tab_rules(auto_switch=True)
         elif kind == "audio":
-            new_clip = TimelineClip(
-                track="A2" if track not in ("A1", "A2") else track,
-                label=label,
-                source_path=path,
-                start_ms=start_ms,
-                duration_ms=dur,
-                source_duration_ms=dur,
-            )
-            self._project.clips.append(new_clip)
-            self._selected_audio_clip_id = new_clip.clip_id
-            self._active_layer_kind = "audio"
-            self._sync_audio_controls()
-            self._apply_layer_tab_rules(auto_switch=True)
+            self._add_audio_source(path, track=track, start_ms=start_ms, place_clip=True)
+            self._refresh_asset_list()
         elif kind == "video":
-            self._project.clips = [c for c in self._project.clips if c.track != "V1"]
-            self._project.clips.append(
-                TimelineClip(
-                    track="V1",
-                    label=label,
-                    source_path=path,
-                    start_ms=start_ms,
-                    duration_ms=dur,
-                    source_duration_ms=dur,
+            if path and Path(path).exists():
+                self._load_video_source(path, start_ms=start_ms)
+            else:
+                self._project.clips = [c for c in self._project.clips if c.track != "V1"]
+                self._project.clips.append(
+                    TimelineClip(
+                        track="V1",
+                        label=label,
+                        source_path=path,
+                        start_ms=start_ms,
+                        duration_ms=dur,
+                        source_duration_ms=dur,
+                    )
                 )
-            )
+            self._refresh_asset_list()
         self._on_timeline_modified()
         self._baseline_snap = self._capture_snapshot()
 
@@ -2354,6 +2624,63 @@ class VideoEditorTab(QWidget):
             self._seek_ms(0, sequential=False)
             return
         self._seek_ms(nxt, sequential=True)
+
+    def _open_tts_dialog(self) -> None:
+        if self._playing:
+            self._toggle_play()
+        t1 = self._project.active_subtitle_clip()
+        timeline_offset_ms = t1.start_ms if t1 is not None else 0
+        source_in_ms = t1.source_in_ms if t1 is not None else 0
+        clip_duration_ms = t1.duration_ms if t1 is not None else None
+
+        base_dir = (
+            Path(self._project.video_path).parent
+            if self._project.video_path
+            else (Path.cwd() / ".hardsub_cache")
+        )
+        stem = Path(self._project.video_path).stem if self._project.video_path else "subtitle"
+        default_out = str(base_dir / f"{stem}_tts_vi.mp3")
+
+        dlg = TTSOptionsDialog(
+            segments=self._project.subtitles,
+            default_output_path=default_out,
+            timeline_offset_ms=timeline_offset_ms,
+            source_in_ms=source_in_ms,
+            clip_duration_ms=clip_duration_ms,
+            t_fn=self._t,
+            parent=self,
+        )
+        if dlg.exec() == TTSOptionsDialog.DialogCode.Accepted and dlg.result_audio is not None:
+            self._apply_tts_result(dlg.result_audio)
+
+    def _apply_tts_result(self, res: TTSResult) -> None:
+        self._push_undo_snapshot()
+        if res.audio_path and res.audio_path not in self._project.audio_assets:
+            self._project.audio_assets.append(res.audio_path)
+            self._refresh_asset_list()
+        self._project.clips = [c for c in self._project.clips if c.track != "A2"]
+        clip_dur = max(1000, int(res.duration_ms or self._project.total_duration_ms()))
+        new_clip = TimelineClip(
+            track="A2",
+            label=Path(res.audio_path).name,
+            source_path=res.audio_path,
+            start_ms=0,
+            duration_ms=clip_dur,
+            source_duration_ms=clip_dur,
+        )
+        self._project.clips.append(new_clip)
+        self._on_audio_layer_selected(new_clip.clip_id)
+        self._on_timeline_modified()
+        self._baseline_snap = self._capture_snapshot()
+        if self._on_toast is not None:
+            self._on_toast(
+                True,
+                self._t("ed_tts_done_toast").format(
+                    voice=res.voice,
+                    cues=res.total_cues,
+                    sped=res.sped_up_cues,
+                ),
+            )
 
     def _open_export_dialog(self) -> None:
         if self._playing:

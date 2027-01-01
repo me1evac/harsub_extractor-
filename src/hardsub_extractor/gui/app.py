@@ -1040,7 +1040,7 @@ class HardSubApp(QMainWindow):
         self._editor_tab = VideoEditorTab(
             t_fn=self._t,
             theme_tokens=_THEMES[self._theme],
-            on_toast=lambda ok, msg: self._tr_toast.show_msg(ok, msg),
+            on_toast=self._on_translate_toast,
             max_undo=self._editor_max_undo,
             parent=self,
         )

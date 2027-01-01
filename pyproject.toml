@@ -12,6 +12,7 @@ dependencies = [
     "pyside6-essentials>=6.12.1",
     "rapidfuzz>=4.0.1",
     "rapidocr-onnxruntime>=1.4.4",
+    "requests>=2.25.0",
 ]
 
 [tool.uv]
@@ -38,6 +39,7 @@ dev = [
 target-version = "py312"
 line-length = 105
 src = ["src", "tests"]
+extend-exclude = ["src/capcut_tts_api"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]

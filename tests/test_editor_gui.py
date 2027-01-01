@@ -218,3 +218,119 @@ def test_export_dialog_displays_stats_and_cancels_safely(monkeypatch, tmp_path) 
         assert "1280x720" in dlg._result_box.toPlainText()
     finally:
         dlg.close()
+
+
+def test_editor_standalone_plus_import_and_external_drag_drop(monkeypatch, tmp_path) -> None:
+    import cv2
+    import numpy as np
+    from PySide6.QtCore import QMimeData, QPointF, QUrl
+    from PySide6.QtGui import QDropEvent
+    from PySide6.QtWidgets import QFileDialog
+
+    import hardsub_extractor.gui.editor_tab as ed_mod
+    from hardsub_extractor.pipeline import VideoInfo
+
+    app = _get_app()
+    vid_a = tmp_path / "standalone_a.mp4"
+    vid_b = tmp_path / "standalone_b.mp4"
+    aud_1 = tmp_path / "bgm.mp3"
+    aud_2 = tmp_path / "sfx.wav"
+    srt_1 = tmp_path / "subs.srt"
+
+    # Write a real tiny 2-frame MP4 so OpenCV capture/preview opens cleanly too
+    writer = cv2.VideoWriter(str(vid_a), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (320, 180))
+    for _ in range(10):
+        writer.write(np.zeros((180, 320, 3), dtype=np.uint8))
+    writer.release()
+    vid_b.write_bytes(b"fake-vid-b")
+    aud_1.write_bytes(b"ID3bgm")
+    aud_2.write_bytes(b"RIFFsfx")
+    srt_1.write_text("1\n00:00:00,200 --> 00:00:01,500\nHello Standalone\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        ed_mod,
+        "inspect_video",
+        lambda p: VideoInfo(str(p), 1280, 720, 30.0, 120, 4000),
+    )
+    monkeypatch.setattr(
+        ed_mod,
+        "probe_media_info",
+        lambda p: (6500, True) if Path_suffix_is_audio(p) else (4000, True),
+    )
+
+    def Path_suffix_is_audio(p) -> bool:
+        return str(p).lower().endswith((".mp3", ".wav"))
+
+    win = HardSubApp()
+    win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    try:
+        # Enter Stage 4 directly without loading anything in Stage 1-3
+        assert win._video_path == ""
+        win._switch_tab("editor")
+        app.processEvents()
+        ed = win._editor_tab
+
+        assert ed._btn_add_media.text() == "+"
+
+        # 1) '+' button opens multi-media picker (video + audio + srt)
+        monkeypatch.setattr(
+            QFileDialog,
+            "getOpenFileNames",
+            lambda *_a, **_kw: ([str(vid_a), str(aud_1), str(srt_1)], ""),
+        )
+        ed._btn_add_media.click()
+        app.processEvents()
+
+        assert ed._project.video_path == str(vid_a)
+        assert ed._project.active_video_clip() is not None
+        assert any(c.track == "A1" for c in ed._project.clips)
+        a2_clips = [c for c in ed._project.clips if c.track == "A2"]
+        assert len(a2_clips) == 1 and a2_clips[0].duration_ms == 6500
+        assert ed._project.active_subtitle_clip() is not None
+        assert len(ed._project.subtitles) == 1
+        assert ed._project.subtitles[0].translated_text == "Hello Standalone"
+
+        # 2) Drag-and-drop external files onto Project Bin (_DraggableAssetList)
+        mime_bin = QMimeData()
+        mime_bin.setUrls([QUrl.fromLocalFile(str(vid_b)), QUrl.fromLocalFile(str(aud_2))])
+        drop_bin = QDropEvent(
+            QPointF(10, 10),
+            Qt.DropAction.CopyAction,
+            mime_bin,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        ed._asset_list.dropEvent(drop_bin)
+        app.processEvents()
+        assert str(vid_b) in ed._project.video_assets
+        assert str(aud_2) in ed._project.audio_assets
+
+        # 3) Drag-and-drop external audio directly onto Timeline A2 row
+        rows = ed._timeline._rows()
+        a2_row_idx = next(i for i, (kind, val) in enumerate(rows) if kind == "track" and val == "A2")
+        a2_y = ed._timeline._RULER_H + a2_row_idx * ed._timeline._ROW_H + 10
+        drop_x = ed._timeline._ms_to_x(2500)
+        mime_tl = QMimeData()
+        mime_tl.setUrls([QUrl.fromLocalFile(str(aud_2))])
+        drop_tl = QDropEvent(
+            QPointF(drop_x, a2_y),
+            Qt.DropAction.CopyAction,
+            mime_tl,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        ed._timeline.dropEvent(drop_tl)
+        app.processEvents()
+
+        sfx_clip = next(c for c in ed._project.clips if c.track == "A2" and c.source_path == str(aud_2))
+        assert sfx_clip.start_ms >= 2000
+
+        # 4) Switching away to Stage 1 (empty session) and back to Stage 4 keeps standalone work
+        win._switch_tab("extract")
+        win._switch_tab("editor")
+        app.processEvents()
+        assert ed._project.video_path == str(vid_a)
+        assert ed._project.active_video_clip() is not None
+        assert len(ed._project.subtitles) == 1
+    finally:
+        win.close()
