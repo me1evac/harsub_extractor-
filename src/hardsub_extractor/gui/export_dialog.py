@@ -212,7 +212,7 @@ class ExportVideoDialog(QDialog):
         self._result_box.setReadOnly(True)
         self._result_box.setFixedHeight(112)
         self._result_box.setStyleSheet(
-            "font-family: Consolas, monospace; font-size: 11px; font-weight: normal;"
+            "font-family: Consolas, monospace; font-size: 11px; font-weight: 400;"
         )
         self._result_box.setPlainText(
             f"Source: {self._project.video_path or '—'}\n"

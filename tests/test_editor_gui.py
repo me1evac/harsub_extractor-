@@ -334,3 +334,104 @@ def test_editor_standalone_plus_import_and_external_drag_drop(monkeypatch, tmp_p
         assert len(ed._project.subtitles) == 1
     finally:
         win.close()
+
+
+def test_premiere_scrub_number_control_and_spinbox_chevrons() -> None:
+    from pathlib import Path
+
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QMouseEvent
+
+    from hardsub_extractor.gui.app import _ensure_chevron_icons
+    from hardsub_extractor.gui.editor_tab import ScrubNumberControl
+    from hardsub_extractor.models import ReviewStatus, SubtitleSegment
+
+    app = _get_app()
+
+    # 1) SpinBox/ComboBox chevron PNGs live strictly in local .hardsub_cache (never C:)
+    up_url, dn_url = _ensure_chevron_icons("dark")
+    assert ".hardsub_cache" in up_url and Path(up_url).exists()
+    assert ".hardsub_cache" in dn_url and Path(dn_url).exists()
+
+    # 2) ScrubNumberControl: hover cursor = SizeHorCursor, drag scrubs, click edits inline
+    ctrl = ScrubNumberControl(value=50, minimum=5, maximum=95, step=1, decimals=0, suffix="%")
+    ctrl.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    ctrl.show()
+    app.processEvents()
+    try:
+        assert ctrl.cursor().shape() == Qt.CursorShape.SizeHorCursor
+        assert ctrl.value() == 50
+
+        # Horizontal drag +40px -> +10 steps -> value 60
+        press_evt = QMouseEvent(
+            QMouseEvent.Type.MouseButtonPress,
+            QPointF(10, 10),
+            QPointF(100, 100),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        move_evt = QMouseEvent(
+            QMouseEvent.Type.MouseMove,
+            QPointF(50, 10),
+            QPointF(140, 100),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        rel_evt = QMouseEvent(
+            QMouseEvent.Type.MouseButtonRelease,
+            QPointF(50, 10),
+            QPointF(140, 100),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        ctrl.mousePressEvent(press_evt)
+        ctrl.mouseMoveEvent(move_evt)
+        ctrl.mouseReleaseEvent(rel_evt)
+        assert ctrl.value() == 60
+        assert not ctrl._edit.isVisible()
+
+        # Click without dragging opens inline editor and commits typed text
+        ctrl.mousePressEvent(press_evt)
+        ctrl.mouseReleaseEvent(
+            QMouseEvent(
+                QMouseEvent.Type.MouseButtonRelease,
+                QPointF(10, 10),
+                QPointF(100, 100),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert ctrl._edit.isVisible()
+        ctrl._edit.setText("72")
+        ctrl._commit_inline_edit()
+        assert ctrl.value() == 72
+        assert not ctrl._edit.isVisible()
+    finally:
+        ctrl.close()
+
+    # 3) Reset row buttons in Text Edit restore defaults cleanly
+    win = HardSubApp()
+    win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    try:
+        win._video_path = "demo.mp4"
+        win._segments = [
+            SubtitleSegment(1, 0, 1000, "你好", 0.95, ReviewStatus.APPROVED, translated_text="Xin chào")
+        ]
+        win._switch_tab("editor")
+        app.processEvents()
+        ed = win._editor_tab
+        ed._on_text_layer_selected()
+        ed._spin_text_x.setValue(30)
+        ed._spin_font_size.setValue(72)
+        ed._reset_text_style("pos")
+        assert ed._spin_text_x.value() == 50
+        assert ed._spin_text_y.value() == 86
+        assert ed._spin_font_size.value() == 72
+        ed._reset_text_style("all")
+        assert ed._spin_font_size.value() == 48
+    finally:
+        win.close()

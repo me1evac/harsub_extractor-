@@ -17,12 +17,14 @@ from PySide6.QtGui import (
     QColor,
     QDrag,
     QFont,
+    QIcon,
     QImage,
     QKeySequence,
     QMouseEvent,
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
     QShortcut,
 )
 from PySide6.QtWidgets import (
@@ -35,6 +37,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMenu,
@@ -49,6 +52,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..effect_plugins import (
+    EffectControlSpec,
+    EffectPlugin,
+    get_effect_plugin,
+    get_mask_param,
+    refresh_effect_plugins,
+    set_mask_param,
+)
 from ..models import ReviewStatus, SubtitleSegment
 from ..pipeline import inspect_video
 from ..tts_sync import TTSResult
@@ -69,6 +80,39 @@ from .tts_dialog import TTSOptionsDialog
 
 _MIME_ASSET = "application/x-harsub-asset"
 _MIME_EFFECT = "application/x-harsub-effect"
+
+
+def _make_transport_icon(kind: str, color_hex: str, size: int = 14) -> QIcon:
+    """Render minimal monochrome transport icons matching app vector stroke."""
+    pix = QPixmap(size, size)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    c = QColor(color_hex)
+    pen = QPen(c, 1.5)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(c)
+    if kind == "play":
+        p.drawPolygon([QPointF(4.0, 2.8), QPointF(size - 3.0, size / 2.0), QPointF(4.0, size - 2.8)])
+    elif kind == "pause":
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        pen.setWidthF(2.0)
+        p.setPen(pen)
+        p.drawLine(QPointF(4.8, 3.0), QPointF(4.8, size - 3.0))
+        p.drawLine(QPointF(size - 4.8, 3.0), QPointF(size - 4.8, size - 3.0))
+    elif kind == "prev":
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(QPointF(3.5, 3.0), QPointF(3.5, size - 3.0))
+        p.setBrush(c)
+        p.drawPolygon([QPointF(size - 3.2, 3.0), QPointF(5.5, size / 2.0), QPointF(size - 3.2, size - 3.0)])
+    elif kind == "next":
+        p.drawPolygon([QPointF(3.2, 3.0), QPointF(size - 5.5, size / 2.0), QPointF(3.2, size - 3.0)])
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(QPointF(size - 3.5, 3.0), QPointF(size - 3.5, size - 3.0))
+    p.end()
+    return QIcon(pix)
 
 
 def _extract_supported_drop_paths(mime: Any) -> list[str]:
@@ -122,6 +166,18 @@ class _AudioMixWorker(QThread):
     def run(self) -> None:
         wav = build_audio_preview_wav(self._project)
         self.done.emit(wav)
+
+
+class _EffectsLoadWorker(QThread):
+    loaded = Signal(list)
+
+    def __init__(self, plugins_dir: Path | None = None, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._plugins_dir = plugins_dir
+
+    def run(self) -> None:
+        plugins = list(refresh_effect_plugins(self._plugins_dir).values())
+        self.loaded.emit(plugins)
 
 
 class _DraggableAssetList(QListWidget):
@@ -189,6 +245,267 @@ class _DraggableEffectList(QListWidget):
         drag.exec(Qt.DropAction.CopyAction)
 
 
+def _make_reset_icon(color_hex: str, size: int = 14) -> QIcon:
+    """Render crisp circular reset arrow matching Premiere Pro parameter rows."""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+    p.setPen(QColor(color_hex))
+
+    font = QFont("Segoe UI Symbol")
+    font.setPixelSize(int(size * 1.2))
+    p.setFont(font)
+
+    p.drawText(
+        QRectF(0, 0, size, size),
+        Qt.AlignmentFlag.AlignCenter,
+        "↺"
+    )
+
+    p.end()
+    return QIcon(pm)
+
+
+def _make_text_glyph(color_hex: str, size: int = 15) -> QPixmap:
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    f = QFont("Georgia", 9)
+    f.setItalic(True)
+    p.setFont(f)
+    p.setPen(QColor(color_hex))
+    p.drawText(QRectF(0, 0, size, size), Qt.AlignmentFlag.AlignCenter, "T")
+    p.end()
+    return pm
+
+
+def _make_chevron_down_pm(color_hex: str, size: int = 12) -> QPixmap:
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(QColor(color_hex), 1.5)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.drawPolyline([QPointF(2.5, 4.2), QPointF(6.0, 7.8), QPointF(9.5, 4.2)])
+    p.end()
+    return pm
+
+
+def _make_color_swatch_icon(hex_color: str, border_hex: str, size: int = 10) -> QIcon:
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.fillRect(0, 0, size, size, QColor(hex_color))
+    p.setPen(QColor(border_hex))
+    p.drawRect(0, 0, size - 1, size - 1)
+    p.end()
+    return QIcon(pm)
+
+
+class ScrubNumberControl(QWidget):
+    """Premiere Pro-style scrubby numeric value: drag (<-> cursor) or click to type."""
+
+    valueChanged = Signal(object)
+
+    def __init__(
+        self,
+        *,
+        value: float = 0.0,
+        minimum: float = 0.0,
+        maximum: float = 100.0,
+        step: float = 1.0,
+        decimals: int = 0,
+        suffix: str = "",
+        theme_tokens: dict[str, str] | None = None,
+        pixels_per_step: float = 4.0,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._min = float(minimum)
+        self._max = float(maximum)
+        self._step = float(step)
+        self._decimals = max(0, int(decimals))
+        self._suffix = suffix
+        self._pixels_per_step = max(1.0, float(pixels_per_step))
+        self._p = dict(theme_tokens or {})
+        self._value = self._clamp(float(value))
+        self._signals_blocked = False
+        self._dragging = False
+        self._moved = False
+        self._hovered = False
+        self._press_x = 0.0
+        self._start_val = self._value
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        self._lbl = QLabel()
+        self._lbl.setCursor(Qt.CursorShape.SizeHorCursor)
+        self._lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._lbl.setContentsMargins(4, 2, 4, 2)
+        lay.addWidget(self._lbl)
+
+        self._edit = QLineEdit()
+        self._edit.setFixedSize(64, 24)
+        self._edit.setVisible(False)
+        self._edit.returnPressed.connect(self._commit_inline_edit)
+        self._edit.editingFinished.connect(self._commit_inline_edit)
+        lay.addWidget(self._edit)
+
+        self.setCursor(Qt.CursorShape.SizeHorCursor)
+        self._refresh_visuals()
+
+    def _clamp(self, val: float) -> float:
+        v = max(self._min, min(self._max, float(val)))
+        return round(v, self._decimals) if self._decimals > 0 else float(int(round(v)))
+
+    def _format_display(self) -> str:
+        num = f"{int(round(self._value))}" if self._decimals == 0 else f"{self._value:.{self._decimals}f}"
+        if not self._suffix:
+            return num
+        return f"{num}{self._suffix}" if self._suffix == "%" else f"{num} {self._suffix.strip()}"
+
+    def _refresh_visuals(self) -> None:
+        self._lbl.setText(self._format_display())
+        accent = self._p.get("accent", "#E09F3E")
+        underline = "text-decoration: underline;" if (self._hovered or self._dragging) else ""
+        self._lbl.setStyleSheet(
+            f"color: {accent}; font-family: 'Consolas', 'Cascadia Mono', monospace; "
+            f"font-size: 12px; font-weight: 500; background: transparent; {underline}"
+        )
+        self._edit.setStyleSheet(
+            f"QLineEdit {{ background: {self._p.get('inner', '#101012')}; "
+            f"color: {self._p.get('text', '#EDEDEF')}; border: 1px solid {accent}; "
+            f"border-radius: 4px; padding: 1px 6px; "
+            f"font-family: 'Consolas', 'Cascadia Mono', monospace; font-size: 12px; }}"
+        )
+
+    def set_theme_tokens(self, tokens: dict[str, str]) -> None:
+        self._p = dict(tokens)
+        self._refresh_visuals()
+
+    def blockSignals(self, block: bool) -> bool:  # noqa: N802
+        prev = self._signals_blocked
+        self._signals_blocked = bool(block)
+        super().blockSignals(block)
+        return prev
+
+    def value(self) -> int | float:
+        if self._decimals == 0:
+            return int(round(self._value))
+        return round(self._value, self._decimals)
+
+    def setValue(self, val: float) -> None:  # noqa: N802
+        clamped = self._clamp(float(val))
+        if clamped == self._value:
+            self._refresh_visuals()
+            return
+        self._value = clamped
+        self._refresh_visuals()
+        if not self._signals_blocked:
+            self.valueChanged.emit(self.value())
+
+    def setRange(self, minimum: float, maximum: float) -> None:  # noqa: N802
+        self._min = float(minimum)
+        self._max = float(maximum)
+        self.setValue(self._value)
+
+    def enterEvent(self, event: Any) -> None:  # noqa: N802
+        self._hovered = True
+        self.setCursor(Qt.CursorShape.SizeHorCursor)
+        self._refresh_visuals()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: Any) -> None:  # noqa: N802
+        self._hovered = False
+        self._refresh_visuals()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self.isEnabled() and not self._edit.isVisible():
+            self._dragging = True
+            self._moved = False
+            self._press_x = float(event.globalPosition().x())
+            self._start_val = self._value
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+            self._refresh_visuals()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._dragging and self.isEnabled():
+            dx = float(event.globalPosition().x()) - self._press_x
+            if abs(dx) >= 3.0 or self._moved:
+                self._moved = True
+                mods = event.modifiers()
+                mult = 0.25 if (mods & Qt.KeyboardModifier.ShiftModifier) else (
+                    4.0 if (mods & Qt.KeyboardModifier.ControlModifier) else 1.0
+                )
+                delta = (dx / self._pixels_per_step) * self._step * mult
+                self.setValue(self._start_val + delta)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._dragging:
+            self._dragging = False
+            was_moved = self._moved
+            self._moved = False
+            self._refresh_visuals()
+            if not was_moved:
+                self._open_inline_edit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event: Any) -> None:  # noqa: N802
+        if self._edit.isVisible() and event.key() == Qt.Key.Key_Escape:
+            self._cancel_inline_edit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _open_inline_edit(self) -> None:
+        raw = f"{int(round(self._value))}" if self._decimals == 0 else f"{self._value:.{self._decimals}f}"
+        self._lbl.setVisible(False)
+        self._edit.setText(raw)
+        self._edit.setVisible(True)
+        self._edit.setFocus()
+        self._edit.selectAll()
+
+    def _cancel_inline_edit(self) -> None:
+        self._edit.blockSignals(True)
+        self._edit.setVisible(False)
+        self._edit.blockSignals(False)
+        self._lbl.setVisible(True)
+        self._refresh_visuals()
+
+    def _commit_inline_edit(self) -> None:
+        if not self._edit.isVisible():
+            return
+        txt = self._edit.text().strip().rstrip("%").replace("px", "").strip()
+        self._edit.blockSignals(True)
+        self._edit.setVisible(False)
+        self._edit.blockSignals(False)
+        self._lbl.setVisible(True)
+        try:
+            parsed = float(txt)
+        except ValueError:
+            self._refresh_visuals()
+            return
+        self.setValue(parsed)
+
+
 class _ProgramCanvas(QWidget):
     """Interactive 16:9 Program Monitor displaying live blurred frames, masks, and subtitle overlay."""
 
@@ -201,9 +518,15 @@ class _ProgramCanvas(QWidget):
     draw_mask_created = Signal(float, float, float, float)
     external_files_dropped = Signal(list)
 
-    def __init__(self, project: VideoEditorProject, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        project: VideoEditorProject,
+        theme_tokens: dict[str, str] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._project = project
+        self._p = dict(theme_tokens or {})
         self._frame_bgr: np.ndarray | None = None
         self._cached_qimg: QImage | None = None
         self._cached_rgb_buf: np.ndarray | None = None
@@ -221,6 +544,10 @@ class _ProgramCanvas(QWidget):
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
         self.setMinimumHeight(240)
+
+    def set_theme_tokens(self, tokens: dict[str, str]) -> None:
+        self._p = dict(tokens)
+        self.update()
 
     def set_draw_mode(self, enabled: bool) -> None:
         self._draw_mode = enabled
@@ -310,7 +637,8 @@ class _ProgramCanvas(QWidget):
     def paintEvent(self, event: Any) -> None:  # noqa: N802
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.fillRect(self.rect(), QColor("#09090b"))
+        p = self._p
+        painter.fillRect(self.rect(), QColor(p.get("inner", "#101012")))
 
         vr = self._video_rect()
         if self._frame_bgr is not None and self._frame_bgr.size > 0:
@@ -319,31 +647,33 @@ class _ProgramCanvas(QWidget):
             if self._cached_qimg is not None:
                 painter.drawImage(vr, self._cached_qimg)
         else:
-            painter.fillRect(vr, QColor("#141418"))
-            painter.setPen(QColor("#71717a"))
+            painter.fillRect(vr, QColor(p.get("card", "#18181B")))
+            painter.setPen(QColor(p.get("muted", "#85858E")))
             painter.drawText(
                 vr,
                 Qt.AlignmentFlag.AlignCenter,
                 "Drop Video onto V1 or open a session to preview",
             )
 
+        accent_col = QColor(p.get("accent", "#E09F3E"))
+        idle_col = QColor(p.get("text_2", "#A1A1AA"))
         # Draw mask rectangles & handles
         for m in self._project.masks:
             r = self._mask_rect_px(m, vr)
             is_sel = m.mask_id == self._selected_mask_id
-            color = QColor("#38bdf8" if m.has_blur else "#f59e0b")
+            color = accent_col if m.has_blur else idle_col
             pen = QPen(color, 2.0 if is_sel else 1.2, Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.drawRect(r)
             tag = f"{m.name}{' [Blur]' if m.has_blur else ' [No Effect]'}"
-            painter.fillRect(QRectF(r.left(), max(vr.top(), r.top() - 16), 145, 16), color)
-            painter.setPen(QColor("#09090b"))
+            painter.fillRect(QRectF(r.left(), max(vr.top(), r.top() - 16), 144, 16), color)
+            painter.setPen(QColor(p.get("accent_fg", "#121214") if m.has_blur else p.get("primary_fg", "#121214")))
             f_tag = painter.font()
             f_tag.setPointSize(8)
-            f_tag.setBold(True)
+            f_tag.setWeight(QFont.Weight.DemiBold)
             painter.setFont(f_tag)
             painter.drawText(
-                QRectF(r.left() + 3, max(vr.top(), r.top() - 16), 140, 16),
+                QRectF(r.left() + 4, max(vr.top(), r.top() - 16), 138, 16),
                 Qt.AlignmentFlag.AlignVCenter,
                 tag,
             )
@@ -356,7 +686,7 @@ class _ProgramCanvas(QWidget):
             ex, ey = self._draw_cur_norm
             rx, ry = min(sx, ex), min(sy, ey)
             rw, rh = abs(ex - sx), abs(ey - sy)
-            painter.setPen(QPen(QColor("#38bdf8"), 2.0, Qt.PenStyle.DotLine))
+            painter.setPen(QPen(accent_col, 2.0, Qt.PenStyle.DotLine))
             painter.drawRect(
                 QRectF(vr.left() + rx * vr.width(), vr.top() + ry * vr.height(), rw * vr.width(), rh * vr.height())
             )
@@ -545,18 +875,20 @@ class _TimelineCanvas(QWidget):
 
     _BASE_TRACKS = ("T1", "V1", "A1", "A2")
     _RULER_H = 24
-    _ROW_H = 30
-    _HEADER_W = 114
+    _ROW_H = 32
+    _HEADER_W = 116
 
     def __init__(
         self,
         project: VideoEditorProject,
         tts_label_fn: Callable[[], str] | None = None,
+        theme_tokens: dict[str, str] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._project = project
         self._tts_label_fn = tts_label_fn
+        self._p = dict(theme_tokens or {})
         self._playhead_ms: int = 0
         self._zoom: float = 1.0
         self._snap: bool = True
@@ -573,6 +905,10 @@ class _TimelineCanvas(QWidget):
         self.setMouseTracking(True)
         self._sync_height()
         self.setMinimumWidth(680)
+
+    def set_theme_tokens(self, tokens: dict[str, str]) -> None:
+        self._p = dict(tokens)
+        self.update()
 
     def _rows(self) -> list[tuple[str, Any]]:
         rows: list[tuple[str, Any]] = [("mask", m) for m in self._project.masks]
@@ -665,15 +1001,15 @@ class _TimelineCanvas(QWidget):
     def paintEvent(self, _event: Any) -> None:  # noqa: N802
         self._sync_height()
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor("#111114"))
+        t = self._p
+        p.fillRect(self.rect(), QColor(t.get("inner", "#101012")))
 
         # Ruler
-        p.fillRect(0, 0, self.width(), self._RULER_H, QColor("#18181b"))
-        p.setPen(QColor("#27272a"))
+        p.fillRect(0, 0, self.width(), self._RULER_H, QColor(t.get("header", "#151517")))
+        p.setPen(QColor(t.get("border", "#28282D")))
         p.drawLine(0, self._RULER_H, self.width(), self._RULER_H)
-        p.setPen(QColor("#a1a1aa"))
-        f = p.font()
-        f.setPointSize(8)
+        p.setPen(QColor(t.get("text_2", "#A1A1AA")))
+        f = QFont("Consolas", 8)
         p.setFont(f)
         p.drawText(8, 16, "Layer / Track")
 
@@ -681,58 +1017,63 @@ class _TimelineCanvas(QWidget):
         step_s = max(1, int(round(total_ms / 1000.0 / 8.0)))
         for s in range(0, int(total_ms / 1000.0) + step_s, step_s):
             tx = self._ms_to_x(s * 1000)
-            p.setPen(QColor("#3f3f46"))
+            p.setPen(QColor(t.get("border", "#28282D")))
             p.drawLine(int(tx), self._RULER_H - 6, int(tx), self._RULER_H)
             mm, ss = divmod(s, 60)
-            p.setPen(QColor("#a1a1aa"))
-            p.drawText(int(tx) + 3, 15, f"{mm:02d}:{ss:02d}")
+            p.setPen(QColor(t.get("text_2", "#A1A1AA")))
+            p.drawText(int(tx) + 4, 15, f"{mm:02d}:{ss:02d}")
 
+        accent_hex = t.get("accent", "#E09F3E")
         colors = {
-            "T1": QColor("#10b981"),
-            "V1": QColor("#3b82f6"),
-            "A1": QColor("#22c55e"),
-            "A2": QColor("#a855f7"),
+            "T1": QColor("#4C9A73"),
+            "V1": QColor("#5B7FA6"),
+            "A1": QColor("#788496"),
+            "A2": QColor(accent_hex),
         }
         names = {"T1": "T1 · Sub", "V1": "V1 · Video", "A1": "A1 · Orig", "A2": "A2 · Audio"}
+        hdr_bg = QColor(t.get("seg_track", "#151517"))
+        line_col = QColor(t.get("border", "#28282D"))
+        muted_col = QColor(t.get("muted", "#85858E"))
+        txt_col = QColor(t.get("text", "#EDEDEF"))
 
         rows = self._rows()
         for idx, (kind, val) in enumerate(rows):
             y = self._RULER_H + idx * self._ROW_H
-            p.fillRect(0, y, self._HEADER_W, self._ROW_H, QColor("#16161a"))
-            p.setPen(QColor("#27272a"))
+            p.fillRect(0, y, self._HEADER_W, self._ROW_H, hdr_bg)
+            p.setPen(line_col)
             p.drawLine(0, y + self._ROW_H, self.width(), y + self._ROW_H)
             p.drawLine(self._HEADER_W, y, self._HEADER_W, y + self._ROW_H)
 
             if kind == "mask":
                 m: BlurMask = val
                 m_idx = idx + 1
-                col = QColor("#38bdf8" if m.has_blur else "#f59e0b")
-                p.setPen(QColor("#71717a") if not m.enabled else col)
-                p.drawText(8, y + 19, f"M{m_idx} · {m.name}")
+                col = QColor(accent_hex if m.has_blur else t.get("text_2", "#A1A1AA"))
+                p.setPen(muted_col if not m.enabled else col)
+                p.drawText(8, y + 20, f"M{m_idx} · {m.name}")
 
                 r = self._mask_rect(idx, m)
-                fill = QColor(col.red(), col.green(), col.blue(), 65 if m.enabled else 22)
+                fill = QColor(col.red(), col.green(), col.blue(), 48 if m.enabled else 18)
                 p.fillRect(r, fill)
-                p.setPen(QPen(QColor("#ffffff") if m.mask_id == self._selected_mask_id else col, 1.5))
+                p.setPen(QPen(txt_col if m.mask_id == self._selected_mask_id else col, 1.5))
                 p.drawRect(r)
-                p.setPen(QColor("#f4f4f5"))
-                lbl = f"{m.name} [{'Gaussian Blur' if m.has_blur else 'Drop Effect'}]"
+                p.setPen(txt_col)
+                lbl = f"{m.name} [{'Blur' if m.has_blur else 'Drop Effect'}]"
                 p.drawText(r.adjusted(6, 0, -6, 0), Qt.AlignmentFlag.AlignVCenter, lbl)
             else:
                 tr: str = val
                 muted = self._project.track_muted.get(tr, False)
-                p.setPen(QColor("#71717a") if muted else colors[tr])
-                p.drawText(8, y + 19, f"{names[tr]}{' [M]' if muted else ''}")
+                p.setPen(muted_col if muted else colors[tr])
+                p.drawText(8, y + 20, f"{names[tr]}{' [M]' if muted else ''}")
 
         # Clips on T1, V1, A1, A2
         for c in self._project.clips:
             r = self._clip_rect(c)
-            col = colors.get(c.track, QColor("#3b82f6"))
-            fill = QColor(col.red(), col.green(), col.blue(), 65 if not c.muted else 22)
+            col = colors.get(c.track, QColor("#5B7FA6"))
+            fill = QColor(col.red(), col.green(), col.blue(), 52 if not c.muted else 18)
             p.fillRect(r, fill)
-            p.setPen(QPen(QColor("#ffffff") if c.clip_id == self._selected_clip_id else col, 1.5))
+            p.setPen(QPen(txt_col if c.clip_id == self._selected_clip_id else col, 1.5))
             p.drawRect(r)
-            p.setPen(QColor("#f4f4f5"))
+            p.setPen(txt_col)
             p.drawText(r.adjusted(6, 0, -6, 0), Qt.AlignmentFlag.AlignVCenter, c.label or c.track)
 
         # T1 individual subtitle block markers
@@ -747,14 +1088,15 @@ class _TimelineCanvas(QWidget):
                     x2 = max(x1 + 3, self._ms_to_x(min(e_ms, sub_clip.end_ms)))
                     p.fillRect(
                         QRectF(x1, self._RULER_H + t1_row * self._ROW_H + 5, x2 - x1, 4),
-                        QColor("#34d399"),
+                        colors["T1"],
                     )
 
-        # Playhead line
+        # Playhead line (Signature Studio Cue Amber)
         px = self._ms_to_x(self._playhead_ms)
-        p.setPen(QPen(QColor("#38bdf8"), 2.0))
+        accent = QColor(accent_hex)
+        p.setPen(QPen(accent, 2.0))
         p.drawLine(int(px), 0, int(px), self.height())
-        p.fillRect(QRectF(px - 5, 0, 10, 10), QColor("#38bdf8"))
+        p.fillRect(QRectF(px - 4, 0, 8, 8), accent)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() != Qt.MouseButton.LeftButton:
@@ -1040,6 +1382,8 @@ class VideoEditorTab(QWidget):
         self._audio_player = AudioPreviewPlayer()
         self._proxy_worker: _ProxyBuildWorker | None = None
         self._audio_worker: _AudioMixWorker | None = None
+        self._effects_worker: _EffectsLoadWorker | None = None
+        self._loaded_effects: list[EffectPlugin] = []
 
         self._max_undo = max(5, min(200, int(max_undo)))
         self._undo_stack: list[dict[str, Any]] = []
@@ -1054,6 +1398,7 @@ class VideoEditorTab(QWidget):
         self._setup_shortcuts()
         self._baseline_snap = self._capture_snapshot()
         self._apply_layer_tab_rules(auto_switch=False)
+        self.reload_effect_plugins()
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -1071,7 +1416,7 @@ class VideoEditorTab(QWidget):
         ll.setSpacing(0)
 
         tab_bar = QHBoxLayout()
-        tab_bar.setContentsMargins(6, 6, 6, 6)
+        tab_bar.setContentsMargins(8, 8, 8, 8)
         tab_bar.setSpacing(4)
         self._panel_btns: list[QPushButton] = []
         for idx, title in enumerate(
@@ -1097,7 +1442,7 @@ class VideoEditorTab(QWidget):
         right_card = QFrame()
         right_card.setObjectName("Card")
         rl = QVBoxLayout(right_card)
-        rl.setContentsMargins(10, 8, 10, 8)
+        rl.setContentsMargins(12, 12, 12, 12)
         rl.setSpacing(8)
 
         mon_hdr = QHBoxLayout()
@@ -1126,7 +1471,7 @@ class VideoEditorTab(QWidget):
         mon_hdr.addWidget(self._btn_export)
         rl.addLayout(mon_hdr)
 
-        self._monitor = _ProgramCanvas(self._project)
+        self._monitor = _ProgramCanvas(self._project, theme_tokens=self._p)
         self._monitor.interaction_started.connect(self._push_undo_snapshot)
         self._monitor.mask_selected.connect(self._on_mask_layer_selected)
         self._monitor.text_selected.connect(self._on_text_layer_selected)
@@ -1140,21 +1485,28 @@ class VideoEditorTab(QWidget):
         rl.addWidget(self._monitor, 1)
 
         trans = QHBoxLayout()
+        trans.setSpacing(8)
         self._lbl_tc = QLabel("00:00:00:00")
+        self._lbl_tc.setObjectName("MonoReadout")
         trans.addWidget(self._lbl_tc)
         trans.addStretch(1)
-        btn_prev = QPushButton("◀|")
-        btn_prev.clicked.connect(lambda: self._step_frame(-1))
-        trans.addWidget(btn_prev)
-        self._btn_play = QPushButton("▶ Play")
+        self._btn_prev_frame = QPushButton()
+        self._btn_prev_frame.setIcon(_make_transport_icon("prev", self._p.get("text", "#EDEDEF"), 14))
+        self._btn_prev_frame.setFixedSize(36, 28)
+        self._btn_prev_frame.clicked.connect(lambda: self._step_frame(-1))
+        trans.addWidget(self._btn_prev_frame)
+        self._btn_play = QPushButton("Play")
+        self._btn_play.setIcon(_make_transport_icon("play", self._p.get("text", "#EDEDEF"), 14))
         self._btn_play.clicked.connect(self._toggle_play)
         trans.addWidget(self._btn_play)
-        btn_next = QPushButton("|▶")
-        btn_next.clicked.connect(lambda: self._step_frame(1))
-        trans.addWidget(btn_next)
+        self._btn_next_frame = QPushButton()
+        self._btn_next_frame.setIcon(_make_transport_icon("next", self._p.get("text", "#EDEDEF"), 14))
+        self._btn_next_frame.setFixedSize(36, 28)
+        self._btn_next_frame.clicked.connect(lambda: self._step_frame(1))
+        trans.addWidget(self._btn_next_frame)
         trans.addStretch(1)
         self._lbl_dur = QLabel("00:00:00:00")
-        self._lbl_dur.setObjectName("Muted")
+        self._lbl_dur.setObjectName("MonoReadout")
         trans.addWidget(self._lbl_dur)
         rl.addLayout(trans)
 
@@ -1166,18 +1518,14 @@ class VideoEditorTab(QWidget):
         tl_card = QFrame()
         tl_card.setObjectName("Card")
         tll = QVBoxLayout(tl_card)
-        tll.setContentsMargins(10, 8, 10, 8)
-        tll.setSpacing(6)
+        tll.setContentsMargins(12, 12, 12, 12)
+        tll.setSpacing(8)
 
         tl_hdr = QHBoxLayout()
         tl_title = QLabel(self._t("ed_timeline_title"))
         tl_title.setObjectName("CardTitle")
         tl_hdr.addWidget(tl_title)
         tl_hdr.addStretch(1)
-
-        btn_add_mask_tl = QPushButton("+ Mask Layer")
-        btn_add_mask_tl.clicked.connect(lambda: self._add_mask_rect(0.14, 0.78, 0.72, 0.16))
-        tl_hdr.addWidget(btn_add_mask_tl)
 
         self._btn_mute_a1 = QPushButton("Mute A1")
         self._btn_mute_a1.setCheckable(True)
@@ -1208,6 +1556,7 @@ class VideoEditorTab(QWidget):
         self._timeline = _TimelineCanvas(
             self._project,
             tts_label_fn=lambda: self._t("ed_tts_action"),
+            theme_tokens=self._p,
         )
         self._timeline.interaction_started.connect(self._push_undo_snapshot)
         self._timeline.playhead_moved.connect(self._on_timeline_playhead_moved)
@@ -1257,157 +1606,396 @@ class VideoEditorTab(QWidget):
 
     def _build_effects_pane(self) -> QWidget:
         w = QWidget()
-        lay = QVBoxLayout(w)
-        lay.setContentsMargins(10, 8, 10, 10)
+        root = QVBoxLayout(w)
+        root.setContentsMargins(12, 8, 12, 12)
+        root.setSpacing(8)
+
+        self._effects_stack = QStackedWidget()
+
+        # Page 0: Ghost Effect Panel shown while scanning Plugs-In/*.py
+        ghost = QWidget()
+        ghost.setObjectName("TransparentPane")
+        gl = QVBoxLayout(ghost)
+        gl.setContentsMargins(0, 0, 0, 0)
+        gl.setSpacing(8)
+
+        self._effects_loading_lbl = QLabel(self._t("ed_effects_loading"))
+        self._effects_loading_lbl.setObjectName("Muted")
+        gl.addWidget(self._effects_loading_lbl)
+
+        self._ghost_cards: list[QFrame] = []
+        self._ghost_bars: list[QFrame] = []
+        for idx in range(3):
+            row = QFrame()
+            row_l = QHBoxLayout(row)
+            row_l.setContentsMargins(10, 8, 10, 8)
+            row_l.setSpacing(10)
+            icon_sk = QFrame()
+            icon_sk.setFixedSize(16, 16)
+            row_l.addWidget(icon_sk)
+            bar_title = QFrame()
+            bar_title.setFixedHeight(10)
+            bar_title.setFixedWidth(130 - idx * 18)
+            row_l.addWidget(bar_title)
+            row_l.addStretch(1)
+            bar_cat = QFrame()
+            bar_cat.setFixedSize(64, 8)
+            row_l.addWidget(bar_cat)
+            gl.addWidget(row)
+            self._ghost_cards.append(row)
+            self._ghost_bars.extend([icon_sk, bar_title, bar_cat])
+        gl.addStretch(1)
+
+        self._btn_apply_ghost = QPushButton(self._t("ed_effects_loading"))
+        self._btn_apply_ghost.setEnabled(False)
+        gl.addWidget(self._btn_apply_ghost)
+        self._effects_stack.addWidget(ghost)
+
+        # Page 1: Loaded Effect Plugins from Plugs-In/
+        ready = QWidget()
+        ready.setObjectName("TransparentPane")
+        lay = QVBoxLayout(ready)
+        lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(8)
-        hint = QLabel("Drag 'Gaussian Blur' onto a mask on Program Monitor")
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        hint = QLabel(self._t("ed_effects_hint"))
         hint.setObjectName("Muted")
         hint.setWordWrap(True)
-        lay.addWidget(hint)
+        top.addWidget(hint, 1)
+        self._btn_reload_effects = QPushButton("Reload")
+        self._btn_reload_effects.setToolTip(self._t("ed_effects_reload_tip"))
+        self._btn_reload_effects.clicked.connect(lambda: self.reload_effect_plugins())
+        top.addWidget(self._btn_reload_effects)
+        lay.addLayout(top)
 
         self._effects_list = _DraggableEffectList()
         self._effects_list.setDragEnabled(True)
-        item = QListWidgetItem("Gaussian Blur  (Video Effects → Blur)")
-        item.setData(Qt.ItemDataRole.UserRole, "gaussian_blur")
-        self._effects_list.addItem(item)
-        self._effects_list.setCurrentRow(0)
         lay.addWidget(self._effects_list, 1)
 
-        btn_apply = QPushButton("Apply Gaussian Blur to Selected Mask")
-        btn_apply.setObjectName("Primary")
-        btn_apply.clicked.connect(self._apply_blur_selected_mask)
-        lay.addWidget(btn_apply)
+        self._btn_apply_effect = QPushButton(self._t("ed_effects_apply"))
+        self._btn_apply_effect.setObjectName("Primary")
+        self._btn_apply_effect.clicked.connect(self._apply_blur_selected_mask)
+        lay.addWidget(self._btn_apply_effect)
+        self._effects_stack.addWidget(ready)
+
+        root.addWidget(self._effects_stack, 1)
+        self._style_effects_ghost()
         return w
+
+    def _style_effects_ghost(self) -> None:
+        bg = self._p.get("elev", "#222226")
+        border = self._p.get("border_soft", "#202024")
+        bar_bg = self._p.get("border", "#28282D")
+        for card in getattr(self, "_ghost_cards", []):
+            card.setStyleSheet(
+                f"QFrame {{ background-color: {bg}; border: 1px solid {border}; border-radius: 8px; }}"
+            )
+        for bar in getattr(self, "_ghost_bars", []):
+            bar.setStyleSheet(f"background-color: {bar_bg}; border: none; border-radius: 4px;")
+
+    def reload_effect_plugins(
+        self, *, plugins_dir: Path | None = None, sync: bool = False
+    ) -> None:
+        """Scan Plugs-In/*.py for effect plugins, displaying the ghost Effect panel while loading."""
+        self._effects_stack.setCurrentIndex(0)
+        if self._effects_worker is not None and self._effects_worker.isRunning():
+            self._effects_worker.wait(500)
+        if sync:
+            plugins = list(refresh_effect_plugins(plugins_dir).values())
+            self._on_effects_loaded(plugins)
+            return
+        worker = _EffectsLoadWorker(plugins_dir=plugins_dir, parent=self)
+        worker.loaded.connect(self._on_effects_loaded)
+        self._effects_worker = worker
+        worker.start()
+
+    def _on_effects_loaded(self, plugins: list[EffectPlugin]) -> None:
+        self._loaded_effects = list(plugins)
+        self._effects_list.clear()
+        for plug in plugins:
+            item = QListWidgetItem(f"{plug.name}  ({plug.category})")
+            item.setData(Qt.ItemDataRole.UserRole, plug.effect_id)
+            self._effects_list.addItem(item)
+        if plugins:
+            self._effects_list.setCurrentRow(0)
+            self._btn_apply_effect.setEnabled(True)
+        else:
+            empty_item = QListWidgetItem(self._t("ed_effects_empty"))
+            empty_item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self._effects_list.addItem(empty_item)
+            self._btn_apply_effect.setEnabled(False)
+        self._effects_stack.setCurrentIndex(1)
 
     def _build_controls_pane(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(10, 8, 10, 10)
+        lay.setContentsMargins(12, 8, 12, 12)
         lay.setSpacing(8)
 
         m_row = QHBoxLayout()
         self._mask_combo = QComboBox()
         self._mask_combo.currentIndexChanged.connect(self._on_mask_combo_changed)
         m_row.addWidget(self._mask_combo, 1)
-        btn_add = QPushButton("+ Mask")
-        btn_add.clicked.connect(lambda: self._add_mask_rect(0.14, 0.78, 0.72, 0.16))
-        m_row.addWidget(btn_add)
         btn_del = QPushButton("Delete")
         btn_del.setObjectName("Danger")
         btn_del.clicked.connect(self._delete_selected_mask)
         m_row.addWidget(btn_del)
         lay.addLayout(m_row)
 
-        self._lbl_mask_fx = QLabel("Effect: Gaussian Blur")
+        self._lbl_mask_fx = QLabel("No effect applied")
         lay.addWidget(self._lbl_mask_fx)
 
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(6)
-
-        self._chk_mask_enabled = QCheckBox("Mask Active")
-        self._chk_mask_enabled.toggled.connect(self._on_mask_ctrl_edited)
-        grid.addWidget(self._chk_mask_enabled, 0, 0, 1, 2)
-
-        grid.addWidget(QLabel("Blurriness"), 1, 0)
-        self._sl_blur = QSlider(Qt.Orientation.Horizontal)
-        self._sl_blur.setRange(0, 40)
-        self._sl_blur.valueChanged.connect(self._on_mask_ctrl_edited)
-        grid.addWidget(self._sl_blur, 1, 1)
-
-        grid.addWidget(QLabel("Mask Feather"), 2, 0)
-        self._sl_feather = QSlider(Qt.Orientation.Horizontal)
-        self._sl_feather.setRange(0, 30)
-        self._sl_feather.valueChanged.connect(self._on_mask_ctrl_edited)
-        grid.addWidget(self._sl_feather, 2, 1)
-
-        grid.addWidget(QLabel("Mask Opacity"), 3, 0)
-        self._sl_opacity = QSlider(Qt.Orientation.Horizontal)
-        self._sl_opacity.setRange(10, 100)
-        self._sl_opacity.valueChanged.connect(self._on_mask_ctrl_edited)
-        grid.addWidget(self._sl_opacity, 3, 1)
-
-        self._chk_mask_timerange = QCheckBox("Limit to Time Range (ms)")
-        self._chk_mask_timerange.toggled.connect(self._on_mask_ctrl_edited)
-        grid.addWidget(self._chk_mask_timerange, 4, 0, 1, 2)
-
-        tr_row = QHBoxLayout()
-        self._spin_m_start = QSpinBox()
-        self._spin_m_start.setRange(0, 36000000)
-        self._spin_m_start.setSingleStep(500)
-        self._spin_m_start.valueChanged.connect(self._on_mask_ctrl_edited)
-        tr_row.addWidget(self._spin_m_start, 1)
-        tr_row.addWidget(QLabel("→"))
-        self._spin_m_end = QSpinBox()
-        self._spin_m_end.setRange(0, 36000000)
-        self._spin_m_end.setSingleStep(500)
-        self._spin_m_end.valueChanged.connect(self._on_mask_ctrl_edited)
-        tr_row.addWidget(self._spin_m_end, 1)
-        grid.addLayout(tr_row, 5, 0, 1, 2)
-
-        lay.addLayout(grid)
+        self._controls_host = QWidget()
+        self._controls_host.setObjectName("TransparentPane")
+        self._controls_grid = QGridLayout(self._controls_host)
+        self._controls_grid.setContentsMargins(0, 0, 0, 0)
+        self._controls_grid.setHorizontalSpacing(8)
+        self._controls_grid.setVerticalSpacing(6)
+        lay.addWidget(self._controls_host)
         lay.addStretch(1)
+
+        self._rendered_effect_id: str | None = None
+        self._rendered_specs: tuple[EffectControlSpec, ...] = ()
+        self._effect_ctrl_map: dict[str, Any] = {}
+        self._chk_mask_enabled: QCheckBox | None = None
+        self._sl_blur: QSlider | None = None
+        self._sl_feather: QSlider | None = None
+        self._sl_opacity: QSlider | None = None
+        self._chk_mask_timerange: QCheckBox | None = None
+        self._spin_m_start: QSpinBox | None = None
+        self._spin_m_end: QSpinBox | None = None
         return w
+
+    def _clear_effect_control_widgets(self) -> None:
+        while self._controls_grid.count():
+            item = self._controls_grid.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+            elif item.layout() is not None:
+                sub = item.layout()
+                while sub.count():
+                    si = sub.takeAt(0)
+                    if si.widget() is not None:
+                        si.widget().deleteLater()
+        self._rendered_effect_id = None
+        self._rendered_specs = ()
+        self._effect_ctrl_map.clear()
+        self._chk_mask_enabled = None
+        self._sl_blur = None
+        self._sl_feather = None
+        self._sl_opacity = None
+        self._chk_mask_timerange = None
+        self._spin_m_start = None
+        self._spin_m_end = None
+
+    def _rebuild_mask_control_widgets(self, plug: EffectPlugin | None) -> None:
+        if plug is None:
+            if self._rendered_effect_id is not None:
+                self._clear_effect_control_widgets()
+            return
+        if self._rendered_effect_id == plug.effect_id:
+            return
+        self._clear_effect_control_widgets()
+        self._rendered_effect_id = plug.effect_id
+        self._rendered_specs = plug.controls
+
+        row_idx = 0
+        for spec in plug.controls:
+            if spec.kind == "checkbox":
+                chk = QCheckBox(spec.label)
+                chk.toggled.connect(self._on_mask_ctrl_edited)
+                self._controls_grid.addWidget(chk, row_idx, 0, 1, 2)
+                self._effect_ctrl_map[spec.key] = chk
+                if spec.key == "enabled":
+                    self._chk_mask_enabled = chk
+                row_idx += 1
+            elif spec.kind == "slider":
+                self._controls_grid.addWidget(QLabel(spec.label), row_idx, 0)
+                sl = QSlider(Qt.Orientation.Horizontal)
+                sl.setRange(int(spec.minimum), int(spec.maximum))
+                sl.setSingleStep(max(1, int(spec.step)))
+                sl.valueChanged.connect(self._on_mask_ctrl_edited)
+                self._controls_grid.addWidget(sl, row_idx, 1)
+                self._effect_ctrl_map[spec.key] = sl
+                if spec.key == "blur_sigma":
+                    self._sl_blur = sl
+                elif spec.key == "feather":
+                    self._sl_feather = sl
+                elif spec.key == "opacity":
+                    self._sl_opacity = sl
+                row_idx += 1
+            elif spec.kind == "scrub":
+                self._controls_grid.addWidget(QLabel(spec.label), row_idx, 0)
+                sc = ScrubNumberControl(
+                    value=float(spec.default if spec.default is not None else spec.minimum),
+                    minimum=spec.minimum,
+                    maximum=spec.maximum,
+                    step=spec.step,
+                    decimals=spec.decimals,
+                    suffix=spec.suffix,
+                    theme_tokens=self._p,
+                )
+                sc.valueChanged.connect(self._on_mask_ctrl_edited)
+                self._controls_grid.addWidget(sc, row_idx, 1)
+                self._effect_ctrl_map[spec.key] = sc
+                row_idx += 1
+            elif spec.kind == "timerange":
+                chk_tr = QCheckBox(spec.label)
+                chk_tr.toggled.connect(self._on_mask_ctrl_edited)
+                self._controls_grid.addWidget(chk_tr, row_idx, 0, 1, 2)
+                row_idx += 1
+
+                tr_row = QHBoxLayout()
+                sp_s = QSpinBox()
+                sp_s.setRange(int(spec.minimum), int(spec.maximum))
+                sp_s.setSingleStep(max(1, int(spec.step)))
+                sp_s.valueChanged.connect(self._on_mask_ctrl_edited)
+                tr_row.addWidget(sp_s, 1)
+                tr_row.addWidget(QLabel("→"))
+                sp_e = QSpinBox()
+                sp_e.setRange(int(spec.minimum), int(spec.maximum))
+                sp_e.setSingleStep(max(1, int(spec.step)))
+                sp_e.valueChanged.connect(self._on_mask_ctrl_edited)
+                tr_row.addWidget(sp_e, 1)
+                self._controls_grid.addLayout(tr_row, row_idx, 0, 1, 2)
+                self._effect_ctrl_map[spec.key] = (chk_tr, sp_s, sp_e)
+                if spec.key == "time_range":
+                    self._chk_mask_timerange = chk_tr
+                    self._spin_m_start = sp_s
+                    self._spin_m_end = sp_e
+                row_idx += 1
 
     def _build_text_pane(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(10, 8, 10, 10)
-        lay.setSpacing(6)
+        lay.setContentsMargins(12, 8, 12, 12)
+        lay.setSpacing(10)
 
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(6)
+        p = self._p
+        style_card = QFrame()
+        style_card.setObjectName("Card")
+        sc_l = QVBoxLayout(style_card)
+        sc_l.setContentsMargins(0, 0, 0, 4)
+        sc_l.setSpacing(0)
 
-        grid.addWidget(QLabel("Font"), 0, 0)
+        # Premiere Pro header bar: v T Text Style .......... ↺
+        self._text_style_hdr = QFrame()
+        self._text_style_hdr.setStyleSheet(
+            f"background-color: {p.get('elev', '#222226')}; "
+            "border-top-left-radius: 11px; border-top-right-radius: 11px;"
+        )
+        hl = QHBoxLayout(self._text_style_hdr)
+        hl.setContentsMargins(12, 8, 12, 8)
+        hl.setSpacing(8)
+        self._txt_hdr_chev = QLabel()
+        self._txt_hdr_chev.setPixmap(_make_chevron_down_pm(p.get("text_2", "#A1A1AA"), 12))
+        hl.addWidget(self._txt_hdr_chev)
+        self._txt_hdr_glyph = QLabel()
+        self._txt_hdr_glyph.setPixmap(_make_text_glyph(p.get("text_2", "#A1A1AA"), 15))
+        hl.addWidget(self._txt_hdr_glyph)
+        hdr_title = QLabel("Text Style")
+        hdr_title.setObjectName("CardTitle")
+        hl.addWidget(hdr_title)
+        hl.addStretch(1)
+        btn_reset_all = QPushButton()
+        btn_reset_all.setIcon(_make_reset_icon(p.get("text_2", "#A1A1AA"), 14))
+        btn_reset_all.setFixedSize(24, 24)
+        btn_reset_all.setToolTip("Reset all text styles")
+        btn_reset_all.setStyleSheet("border: none; background: transparent; padding: 0px;")
+        btn_reset_all.clicked.connect(lambda: self._reset_text_style("all"))
+        hl.addWidget(btn_reset_all)
+        sc_l.addWidget(self._text_style_hdr)
+
+        self._txt_reset_btns: list[QPushButton] = [btn_reset_all]
+
+        def _add_param_row(
+            label_text: str, value_widget: QWidget, reset_key: str, *, divider: bool = True
+        ) -> None:
+            if divider:
+                div = QFrame()
+                div.setObjectName("CardHeaderDivider")
+                div.setFixedHeight(1)
+                sc_l.addWidget(div)
+            r = QWidget()
+            r.setObjectName("TransparentPane")
+            rl = QHBoxLayout(r)
+            rl.setContentsMargins(16, 6, 12, 6)
+            rl.setSpacing(8)
+            lbl = QLabel(label_text)
+            lbl.setObjectName("MutedBold")
+            lbl.setFixedWidth(108)
+            rl.addWidget(lbl)
+            rl.addWidget(value_widget)
+            rl.addStretch(1)
+            rb = QPushButton()
+            rb.setIcon(_make_reset_icon(p.get("muted", "#85858E"), 14))
+            rb.setFixedSize(22, 22)
+            rb.setToolTip(f"Reset {label_text}")
+            rb.setStyleSheet("border: none; background: transparent; padding: 0px;")
+            rb.clicked.connect(lambda _=False, k=reset_key: self._reset_text_style(k))
+            self._txt_reset_btns.append(rb)
+            rl.addWidget(rb)
+            sc_l.addWidget(r)
+
+        # Row 1: Font
         self._font_combo = QComboBox()
         for f in ("Arial", "Segoe UI", "Noto Sans", "Tahoma", "Verdana"):
             self._font_combo.addItem(f, f)
+        self._font_combo.setMinimumWidth(148)
         self._font_combo.currentIndexChanged.connect(self._on_text_style_edited)
-        grid.addWidget(self._font_combo, 0, 1)
+        _add_param_row("Font", self._font_combo, "font", divider=False)
 
-        grid.addWidget(QLabel("Scale / Size"), 1, 0)
-        self._spin_font_size = QSpinBox()
-        self._spin_font_size.setRange(16, 120)
-        self._spin_font_size.setValue(48)
-        self._spin_font_size.valueChanged.connect(self._on_text_style_edited)
-        grid.addWidget(self._spin_font_size, 1, 1)
-
-        grid.addWidget(QLabel("Position X / Y"), 2, 0)
-        xy_row = QHBoxLayout()
-        xy_row.setSpacing(8)
-        self._spin_text_x = QSpinBox()
-        self._spin_text_x.setRange(5, 95)
-        self._spin_text_x.setValue(50)
-        self._spin_text_x.setPrefix("X ")
-        self._spin_text_x.setSuffix("%")
+        # Row 2: Position (X%, Y% Premiere scrubby numbers)
+        xy_box = QWidget()
+        xy_box.setObjectName("TransparentPane")
+        xy_l = QHBoxLayout(xy_box)
+        xy_l.setContentsMargins(0, 0, 0, 0)
+        xy_l.setSpacing(16)
+        self._spin_text_x = ScrubNumberControl(
+            value=50, minimum=5, maximum=95, step=1, decimals=0, suffix="%", theme_tokens=self._p
+        )
         self._spin_text_x.valueChanged.connect(self._on_text_style_edited)
-        xy_row.addWidget(self._spin_text_x, 1)
-        self._spin_text_y = QSpinBox()
-        self._spin_text_y.setRange(5, 95)
-        self._spin_text_y.setValue(86)
-        self._spin_text_y.setPrefix("Y ")
-        self._spin_text_y.setSuffix("%")
+        self._spin_text_y = ScrubNumberControl(
+            value=86, minimum=5, maximum=95, step=1, decimals=0, suffix="%", theme_tokens=self._p
+        )
         self._spin_text_y.valueChanged.connect(self._on_text_style_edited)
-        xy_row.addWidget(self._spin_text_y, 1)
-        grid.addLayout(xy_row, 2, 1)
+        xy_l.addWidget(self._spin_text_x)
+        xy_l.addWidget(self._spin_text_y)
+        _add_param_row("Position", xy_box, "pos")
 
-        grid.addWidget(QLabel("Colors & Outline"), 3, 0)
-        col_row = QHBoxLayout()
-        self._btn_fill_col = QPushButton("Inside #FFFFFF")
+        # Row 3: Scale / Size
+        self._spin_font_size = ScrubNumberControl(
+            value=48, minimum=16, maximum=120, step=1, decimals=0, suffix="px", theme_tokens=self._p
+        )
+        self._spin_font_size.valueChanged.connect(self._on_text_style_edited)
+        _add_param_row("Scale / Size", self._spin_font_size, "scale")
+
+        # Row 4: Colors & Outline
+        col_box = QWidget()
+        col_box.setObjectName("TransparentPane")
+        col_row = QHBoxLayout(col_box)
+        col_row.setContentsMargins(0, 0, 0, 0)
+        col_row.setSpacing(8)
+        self._btn_fill_col = QPushButton("Inside")
+        self._btn_fill_col.setIcon(_make_color_swatch_icon("#ffffff", p.get("border", "#28282D")))
+        self._btn_fill_col.setToolTip("#FFFFFF")
         self._btn_fill_col.clicked.connect(lambda: self._pick_color("fill"))
         col_row.addWidget(self._btn_fill_col)
-        self._btn_out_col = QPushButton("Outline #000000")
+        self._btn_out_col = QPushButton("Outline")
+        self._btn_out_col.setIcon(_make_color_swatch_icon("#000000", p.get("border", "#28282D")))
+        self._btn_out_col.setToolTip("#000000")
         self._btn_out_col.clicked.connect(lambda: self._pick_color("outline"))
         col_row.addWidget(self._btn_out_col)
-        self._spin_out_w = QDoubleSpinBox()
-        self._spin_out_w.setRange(0.0, 8.0)
-        self._spin_out_w.setSingleStep(0.5)
-        self._spin_out_w.setValue(2.5)
+        self._spin_out_w = ScrubNumberControl(
+            value=2.5, minimum=0.0, maximum=8.0, step=0.1, decimals=1, suffix="", theme_tokens=self._p
+        )
         self._spin_out_w.valueChanged.connect(self._on_text_style_edited)
         col_row.addWidget(self._spin_out_w)
-        grid.addLayout(col_row, 3, 1)
-        lay.addLayout(grid)
+        _add_param_row("Colors & Outline", col_box, "colors")
+
+        lay.addWidget(style_card)
 
         lay.addWidget(QLabel("Active Line Text (at Playhead)"))
         self._edit_line_text = QTextEdit()
@@ -1675,14 +2263,21 @@ class VideoEditorTab(QWidget):
         self._spin_text_x.setValue(int(round(st.pos_x * 100)))
         self._spin_text_y.setValue(int(round(st.pos_y * 100)))
         self._spin_out_w.setValue(float(st.outline_width))
-        self._btn_fill_col.setText(f"Inside {st.fill_color.upper()}")
-        self._btn_out_col.setText(f"Outline {st.outline_color.upper()}")
+        border_col = self._p.get("border", "#28282D")
+        self._btn_fill_col.setText("Inside")
+        self._btn_fill_col.setIcon(_make_color_swatch_icon(st.fill_color, border_col))
+        self._btn_fill_col.setToolTip(st.fill_color.upper())
+        self._btn_out_col.setText("Outline")
+        self._btn_out_col.setIcon(_make_color_swatch_icon(st.outline_color, border_col))
+        self._btn_out_col.setToolTip(st.outline_color.upper())
         for w in widgets:
             w.blockSignals(False)
 
     def _apply_layer_tab_rules(self, *, auto_switch: bool = False) -> None:
-        """Enforce layer-specific settings: Mask -> Effect Controls; Text -> Text Edit; Audio -> Audio Edit."""
-        has_mask = any(m.mask_id == self._selected_mask_id for m in self._project.masks)
+        """Enforce layer-specific settings: Mask with effect -> Effect Controls; Empty Mask -> Effects; Text -> Text Edit; Audio -> Audio Edit."""
+        sel_mask = next((m for m in self._project.masks if m.mask_id == self._selected_mask_id), None)
+        has_mask = sel_mask is not None
+        has_mask_effect = sel_mask is not None and sel_mask.has_blur
         has_text = self._project.active_subtitle_clip() is not None
         has_audio = any(
             c.clip_id == self._selected_audio_clip_id and c.track in ("A1", "A2")
@@ -1695,14 +2290,16 @@ class VideoEditorTab(QWidget):
         elif self._active_layer_kind == "audio" and not has_audio:
             self._active_layer_kind = None
 
-        allow_mask_panel = self._active_layer_kind == "mask"
+        allow_mask_panel = self._active_layer_kind == "mask" and has_mask_effect
         allow_text_panel = self._active_layer_kind == "text"
         allow_audio_panel = self._active_layer_kind == "audio"
         self._panel_btns[2].setEnabled(allow_mask_panel)
         self._panel_btns[3].setEnabled(allow_text_panel)
         self._panel_btns[4].setEnabled(allow_audio_panel)
         self._panel_btns[2].setToolTip(
-            "" if allow_mask_panel else "Select a Mask layer (M1, M2...) to edit Effect Controls"
+            ""
+            if allow_mask_panel
+            else "Drop an effect onto a mask first to access Effect Controls"
         )
         self._panel_btns[3].setToolTip(
             "" if allow_text_panel else "Select Text layer (T1) — other layers cannot change Text Edit"
@@ -1715,6 +2312,9 @@ class VideoEditorTab(QWidget):
             if allow_mask_panel:
                 self._switch_panel(2)
                 return
+            if self._active_layer_kind == "mask" and not has_mask_effect:
+                self._switch_panel(1)  # Empty mask -> auto-switch to Effects tab
+                return
             if allow_text_panel:
                 self._switch_panel(3)
                 return
@@ -1726,6 +2326,8 @@ class VideoEditorTab(QWidget):
         if cur in (2, 3, 4) and not self._panel_btns[cur].isEnabled():
             if allow_mask_panel:
                 self._switch_panel(2)
+            elif self._active_layer_kind == "mask" and not has_mask_effect:
+                self._switch_panel(1)
             elif allow_text_panel:
                 self._switch_panel(3)
             elif allow_audio_panel:
@@ -2189,7 +2791,9 @@ class VideoEditorTab(QWidget):
         if not self._project.masks:
             self._add_mask_rect(0.14, 0.78, 0.72, 0.16)
         target_id = self._selected_mask_id or self._project.masks[0].mask_id
-        self._apply_effect_to_mask(target_id, "gaussian_blur")
+        cur = self._effects_list.currentItem()
+        eff_id = cur.data(Qt.ItemDataRole.UserRole) if cur is not None else None
+        self._apply_effect_to_mask(target_id, str(eff_id or "gaussian_blur"))
 
     def _on_timeline_effect_dropped(self, mask_id: str, effect_id: str) -> None:
         if not mask_id:
@@ -2204,18 +2808,21 @@ class VideoEditorTab(QWidget):
         self._monitor.invalidate_mask_cache()
 
     def _apply_effect_to_mask(self, mask_id: str, effect_id: str) -> None:
-        if effect_id != "gaussian_blur":
+        plug = get_effect_plugin(effect_id)
+        if plug is None:
             return
         self._push_undo_snapshot()
         for m in self._project.masks:
             if m.mask_id == mask_id:
                 m.has_blur = True
+                m.effect_id = plug.effect_id
                 m.enabled = True
                 self._selected_mask_id = mask_id
                 self._active_layer_kind = "mask"
                 self._monitor.set_selected_mask(mask_id)
                 self._timeline.set_selected_mask(mask_id)
                 break
+        self._lbl_mask_fx.setText(f"Effect: {plug.name}")
         self._sync_mask_controls()
         self._apply_layer_tab_rules(auto_switch=True)  # Jump to Effect Controls & lock Text Edit
         self._monitor.invalidate_mask_cache()
@@ -2241,75 +2848,84 @@ class VideoEditorTab(QWidget):
         self._mask_combo.blockSignals(False)
 
         m = next((x for x in self._project.masks if x.mask_id == self._selected_mask_id), None)
-        has_m = m is not None
-        for w in (
-            self._chk_mask_enabled,
-            self._sl_blur,
-            self._sl_feather,
-            self._sl_opacity,
-            self._chk_mask_timerange,
-        ):
-            w.setEnabled(has_m and (m.has_blur if m else False))
-        self._chk_mask_enabled.setEnabled(has_m)
-
         if m is None:
-            self._lbl_mask_fx.setText("No masks yet — click + Draw Mask or + Mask")
+            self._rebuild_mask_control_widgets(None)
+            self._lbl_mask_fx.setText("No masks yet — click + Draw Mask")
             return
 
-        self._lbl_mask_fx.setText(
-            "fx  Gaussian Blur (Active)"
-            if m.has_blur
-            else "Drop 'Gaussian Blur' from Effects onto this mask"
-        )
-        for w in (
-            self._chk_mask_enabled,
-            self._sl_blur,
-            self._sl_feather,
-            self._sl_opacity,
-            self._chk_mask_timerange,
-            self._spin_m_start,
-            self._spin_m_end,
-        ):
-            w.blockSignals(True)
-        self._chk_mask_enabled.setChecked(m.enabled)
-        self._sl_blur.setValue(int(round(m.blur_sigma)))
-        self._sl_feather.setValue(int(m.feather))
-        self._sl_opacity.setValue(int(round(m.opacity * 100)))
-        tr_on = m.start_ms is not None or m.end_ms is not None
-        self._chk_mask_timerange.setChecked(tr_on)
-        self._spin_m_start.setEnabled(tr_on and m.has_blur)
-        self._spin_m_end.setEnabled(tr_on and m.has_blur)
-        self._spin_m_start.setValue(m.start_ms or 0)
-        self._spin_m_end.setValue(m.end_ms if m.end_ms is not None else self._project.total_duration_ms())
-        for w in (
-            self._chk_mask_enabled,
-            self._sl_blur,
-            self._sl_feather,
-            self._sl_opacity,
-            self._chk_mask_timerange,
-            self._spin_m_start,
-            self._spin_m_end,
-        ):
-            w.blockSignals(False)
+        if not m.has_blur:
+            self._rebuild_mask_control_widgets(None)
+            self._lbl_mask_fx.setText("Drop an effect from Effects onto this mask")
+            return
+
+        plug = get_effect_plugin(m.effect_id or "gaussian_blur")
+        self._rebuild_mask_control_widgets(plug)
+        if plug is None:
+            self._lbl_mask_fx.setText(f"Missing plugin: {m.effect_id}")
+            return
+
+        self._lbl_mask_fx.setText(f"fx  {plug.name} (Active)")
+        for spec in self._rendered_specs:
+            ctrl = self._effect_ctrl_map.get(spec.key)
+            if ctrl is None:
+                continue
+            if spec.kind == "timerange":
+                chk_tr, sp_s, sp_e = ctrl
+                for w in (chk_tr, sp_s, sp_e):
+                    w.blockSignals(True)
+                tr_on = m.start_ms is not None or m.end_ms is not None
+                chk_tr.setChecked(tr_on)
+                sp_s.setEnabled(tr_on)
+                sp_e.setEnabled(tr_on)
+                sp_s.setValue(m.start_ms or 0)
+                sp_e.setValue(m.end_ms if m.end_ms is not None else self._project.total_duration_ms())
+                for w in (chk_tr, sp_s, sp_e):
+                    w.blockSignals(False)
+            elif spec.kind == "checkbox":
+                ctrl.blockSignals(True)
+                ctrl.setChecked(bool(get_mask_param(m, spec.key, spec.default)))
+                ctrl.blockSignals(False)
+            elif spec.kind == "slider":
+                val = float(get_mask_param(m, spec.key, spec.default if spec.default is not None else 0.0))
+                ctrl.blockSignals(True)
+                ctrl.setValue(int(round(val / spec.scale)) if spec.scale else int(round(val)))
+                ctrl.blockSignals(False)
+            elif spec.kind == "scrub":
+                val = float(get_mask_param(m, spec.key, spec.default if spec.default is not None else 0.0))
+                ctrl.blockSignals(True)
+                ctrl.setValue(val)
+                ctrl.blockSignals(False)
 
     def _on_mask_ctrl_edited(self) -> None:
         m = next((x for x in self._project.masks if x.mask_id == self._selected_mask_id), None)
-        if m is None:
+        if m is None or not m.has_blur:
             return
-        m.enabled = self._chk_mask_enabled.isChecked()
-        m.blur_sigma = float(self._sl_blur.value())
-        m.feather = int(self._sl_feather.value())
-        m.opacity = self._sl_opacity.value() / 100.0
-        if self._chk_mask_timerange.isChecked():
-            m.start_ms = int(self._spin_m_start.value())
-            m.end_ms = max(m.start_ms + 300, int(self._spin_m_end.value()))
-            self._spin_m_start.setEnabled(m.has_blur)
-            self._spin_m_end.setEnabled(m.has_blur)
-        else:
-            m.start_ms = None
-            m.end_ms = None
-            self._spin_m_start.setEnabled(False)
-            self._spin_m_end.setEnabled(False)
+        for spec in self._rendered_specs:
+            ctrl = self._effect_ctrl_map.get(spec.key)
+            if ctrl is None:
+                continue
+            if spec.kind == "timerange":
+                chk_tr, sp_s, sp_e = ctrl
+                if chk_tr.isChecked():
+                    m.start_ms = int(sp_s.value())
+                    m.end_ms = max(m.start_ms + 300, int(sp_e.value()))
+                    sp_s.setEnabled(True)
+                    sp_e.setEnabled(True)
+                else:
+                    m.start_ms = None
+                    m.end_ms = None
+                    sp_s.setEnabled(False)
+                    sp_e.setEnabled(False)
+            elif spec.kind == "checkbox":
+                set_mask_param(m, spec.key, bool(ctrl.isChecked()))
+            elif spec.kind == "slider":
+                raw = float(ctrl.value())
+                val = raw * spec.scale if spec.scale != 1.0 else raw
+                if spec.key == "feather":
+                    val = int(round(val))
+                set_mask_param(m, spec.key, val)
+            elif spec.kind == "scrub":
+                set_mask_param(m, spec.key, ctrl.value())
         self._monitor.invalidate_mask_cache()
         self._timeline.update()
         self._ctrl_undo_timer.start()
@@ -2341,12 +2957,33 @@ class VideoEditorTab(QWidget):
             return
         self._push_undo_snapshot()
         hexc = chosen.name().lower()
+        border_col = self._p.get("border", "#28282D")
         if target == "fill":
             st.fill_color = hexc
-            self._btn_fill_col.setText(f"Inside {hexc.upper()}")
+            self._btn_fill_col.setIcon(_make_color_swatch_icon(hexc, border_col))
+            self._btn_fill_col.setToolTip(hexc.upper())
         else:
             st.outline_color = hexc
-            self._btn_out_col.setText(f"Outline {hexc.upper()}")
+            self._btn_out_col.setIcon(_make_color_swatch_icon(hexc, border_col))
+            self._btn_out_col.setToolTip(hexc.upper())
+        self._monitor.update()
+        self._baseline_snap = self._capture_snapshot()
+
+    def _reset_text_style(self, which: str) -> None:
+        self._push_undo_snapshot()
+        st = self._project.subtitle_style
+        if which in ("all", "font"):
+            st.font_family = "Arial"
+        if which in ("all", "pos"):
+            st.pos_x = 0.50
+            st.pos_y = 0.86
+        if which in ("all", "scale"):
+            st.font_size = 48
+        if which in ("all", "colors"):
+            st.fill_color = "#ffffff"
+            st.outline_color = "#000000"
+            st.outline_width = 2.5
+        self._sync_text_style_widgets()
         self._monitor.update()
         self._baseline_snap = self._capture_snapshot()
 
@@ -2500,6 +3137,8 @@ class VideoEditorTab(QWidget):
         if self._proxy_worker is not None and self._proxy_worker.isRunning():
             self._proxy_worker.stop()
             self._proxy_worker.wait(1000)
+        if self._effects_worker is not None and self._effects_worker.isRunning():
+            self._effects_worker.wait(1000)
         self._proxy_worker = _ProxyBuildWorker(self._project.video_path, self)
         self._proxy_worker.done.connect(self._on_proxy_ready)
         self._proxy_worker.start()
@@ -2601,7 +3240,9 @@ class VideoEditorTab(QWidget):
 
     def _toggle_play(self) -> None:
         self._playing = not self._playing
-        self._btn_play.setText("⏸ Pause" if self._playing else "▶ Play")
+        fg = self._p.get("text", "#EDEDEF")
+        self._btn_play.setText("Pause" if self._playing else "Play")
+        self._btn_play.setIcon(_make_transport_icon("pause" if self._playing else "play", fg, 14))
         if self._playing:
             self._play_wall_origin = time.monotonic()
             self._play_ms_origin = self._playhead_ms
@@ -2620,10 +3261,38 @@ class VideoEditorTab(QWidget):
             self._playing = False
             self._play_timer.stop()
             self._audio_player.stop()
-            self._btn_play.setText("▶ Play")
+            self._btn_play.setText("Play")
+            self._btn_play.setIcon(
+                _make_transport_icon("play", self._p.get("text", "#EDEDEF"), 14)
+            )
             self._seek_ms(0, sequential=False)
             return
         self._seek_ms(nxt, sequential=True)
+
+    def set_theme_tokens(self, tokens: dict[str, str]) -> None:
+        self._p = dict(tokens)
+        fg = self._p.get("text", "#EDEDEF")
+        t2 = self._p.get("text_2", "#A1A1AA")
+        muted = self._p.get("muted", "#85858E")
+        self._monitor.set_theme_tokens(self._p)
+        self._timeline.set_theme_tokens(self._p)
+        self._btn_prev_frame.setIcon(_make_transport_icon("prev", fg, 14))
+        self._btn_next_frame.setIcon(_make_transport_icon("next", fg, 14))
+        self._btn_play.setIcon(
+            _make_transport_icon("pause" if self._playing else "play", fg, 14)
+        )
+        self._text_style_hdr.setStyleSheet(
+            f"background-color: {self._p.get('elev', '#222226')}; "
+            "border-top-left-radius: 11px; border-top-right-radius: 11px;"
+        )
+        self._txt_hdr_chev.setPixmap(_make_chevron_down_pm(t2, 12))
+        self._txt_hdr_glyph.setPixmap(_make_text_glyph(t2, 15))
+        for idx, rb in enumerate(self._txt_reset_btns):
+            rb.setIcon(_make_reset_icon(t2 if idx == 0 else muted, 14))
+        self._style_effects_ghost()
+        for ctrl in (self._spin_text_x, self._spin_text_y, self._spin_font_size, self._spin_out_w):
+            ctrl.set_theme_tokens(self._p)
+        self._sync_text_style_widgets()
 
     def _open_tts_dialog(self) -> None:
         if self._playing:
@@ -2647,6 +3316,7 @@ class VideoEditorTab(QWidget):
             timeline_offset_ms=timeline_offset_ms,
             source_in_ms=source_in_ms,
             clip_duration_ms=clip_duration_ms,
+            theme_tokens=self._p,
             t_fn=self._t,
             parent=self,
         )
@@ -2703,3 +3373,5 @@ class VideoEditorTab(QWidget):
         if self._proxy_worker is not None and self._proxy_worker.isRunning():
             self._proxy_worker.stop()
             self._proxy_worker.wait(1000)
+        if self._effects_worker is not None and self._effects_worker.isRunning():
+            self._effects_worker.wait(1000)

@@ -106,85 +106,142 @@ def _scaled_size(base_size: int) -> int:
 
 _THEMES = {
     "dark": {
-        "bg": "#0e0e0e",
-        "header": "#111111",
-        "card": "#141414",
-        "inner": "#101010",
-        "elev": "#1e1e1e",
-        "elev_hover": "#282828",
-        "seg_track": "#161616",
-        "seg_sel": "#252525",
-        "border": "#272727",
-        "border_soft": "#202020",
-        "text": "#f4f4f5",
-        "text_2": "#a1a1aa",
-        "muted": "#8e8e93",
-        "primary_bg": "#f4f4f5",
-        "primary_hover": "#ffffff",
-        "primary_fg": "#0f0f0f",
-        "disabled_bg": "#1f1f1f",
-        "disabled_fg": "#6b6b70",
-        "badge_bg": "#232323",
-        "badge_fg": "#a1a1aa",
-        "badge_active_bg": "#3a3a3a",
-        "badge_active_fg": "#f4f4f5",
-        "amber_bg": "#2b2109",
-        "amber_fg": "#fcd34d",
-        "green_fg": "#4ade80",
-        "red_fill": "#d83b31",
-        "red_hover": "#e14a40",
-        "sel_bg": "#262626",
-        "sel_fg": "#ffffff",
-        "slider_track": "#2c2c2c",
-        "slider_fill": "#e4e4e7",
-        "thumb_bg": "#ffffff",
+        "bg": "#121214",
+        "header": "#151517",
+        "card": "#18181B",
+        "inner": "#101012",
+        "elev": "#222226",
+        "elev_hover": "#2C2C31",
+        "seg_track": "#151517",
+        "seg_sel": "#242428",
+        "border": "#28282D",
+        "border_soft": "#202024",
+        "text": "#EDEDEF",
+        "text_2": "#A1A1AA",
+        "muted": "#85858E",
+        "accent": "#E09F3E",
+        "accent_hover": "#E8AF58",
+        "accent_fg": "#121214",
+        "accent_text": "#E5AA4C",
+        "primary_bg": "#EDEDEF",
+        "primary_hover": "#FFFFFF",
+        "primary_fg": "#121214",
+        "disabled_bg": "#1E1E22",
+        "disabled_fg": "#64646C",
+        "badge_bg": "#222226",
+        "badge_fg": "#A1A1AA",
+        "badge_active_bg": "#323238",
+        "badge_active_fg": "#EDEDEF",
+        "amber_bg": "#261D0D",
+        "amber_fg": "#E5AA4C",
+        "green_bg": "#12261C",
+        "green_border": "#21543A",
+        "green_fg": "#4CC38A",
+        "green_btn": "#16804B",
+        "green_btn_hover": "#1B9859",
+        "red_bg": "#281415",
+        "red_border": "#5E2326",
+        "red_fg": "#F48F92",
+        "red_fill": "#E5484D",
+        "red_hover": "#DC3E42",
+        "sel_bg": "#26262B",
+        "sel_fg": "#EDEDEF",
+        "slider_track": "#2B2B31",
+        "slider_fill": "#E09F3E",
+        "thumb_bg": "#EDEDEF",
     },
     "light": {
-        "bg": "#f4f4f5",
-        "header": "#ffffff",
-        "card": "#ffffff",
-        "inner": "#fafafa",
-        "elev": "#f4f4f5",
-        "elev_hover": "#e4e4e7",
-        "seg_track": "#f0f0f2",
-        "seg_sel": "#ffffff",
-        "border": "#e4e4e7",
-        "border_soft": "#ececef",
-        "text": "#09090b",
-        "text_2": "#52525b",
-        "muted": "#62626b",
-        "primary_bg": "#18181b",
-        "primary_hover": "#27272a",
-        "primary_fg": "#ffffff",
-        "disabled_bg": "#f0f0f2",
-        "disabled_fg": "#9ca3af",
-        "badge_bg": "#e4e4e7",
-        "badge_fg": "#52525b",
-        "badge_active_bg": "#18181b",
-        "badge_active_fg": "#ffffff",
-        "amber_bg": "#fef3c7",
-        "amber_fg": "#92400e",
-        "green_fg": "#15803d",
-        "red_fill": "#de332a",
-        "red_hover": "#c72a22",
-        "sel_bg": "#e4e4e7",
-        "sel_fg": "#09090b",
-        "slider_track": "#d4d4d8",
-        "slider_fill": "#18181b",
-        "thumb_bg": "#18181b",
+        "bg": "#F7F7F8",
+        "header": "#FFFFFF",
+        "card": "#FFFFFF",
+        "inner": "#F2F2F4",
+        "elev": "#F2F2F4",
+        "elev_hover": "#E6E6EA",
+        "seg_track": "#EFEFF1",
+        "seg_sel": "#FFFFFF",
+        "border": "#E2E2E6",
+        "border_soft": "#ECECEF",
+        "text": "#17171A",
+        "text_2": "#52525B",
+        "muted": "#6E6E77",
+        "accent": "#B45309",
+        "accent_hover": "#92400E",
+        "accent_fg": "#FFFFFF",
+        "accent_text": "#9A4A0B",
+        "primary_bg": "#17171A",
+        "primary_hover": "#27272C",
+        "primary_fg": "#FFFFFF",
+        "disabled_bg": "#EFEFF1",
+        "disabled_fg": "#9898A2",
+        "badge_bg": "#E6E6EA",
+        "badge_fg": "#52525B",
+        "badge_active_bg": "#17171A",
+        "badge_active_fg": "#FFFFFF",
+        "amber_bg": "#FFFBEB",
+        "amber_fg": "#92400E",
+        "green_bg": "#ECFDF3",
+        "green_border": "#BBF7D0",
+        "green_fg": "#15803D",
+        "green_btn": "#16A34A",
+        "green_btn_hover": "#15803D",
+        "red_bg": "#FEF2F2",
+        "red_border": "#FECACA",
+        "red_fg": "#B91C1C",
+        "red_fill": "#DC2626",
+        "red_hover": "#B91C1C",
+        "sel_bg": "#E6E6EA",
+        "sel_fg": "#17171A",
+        "slider_track": "#D8D8DF",
+        "slider_fill": "#B45309",
+        "thumb_bg": "#17171A",
     },
 }
 
 
+def _icon_cache_dir(theme_name: str) -> Path:
+    """Return local icon cache directory (inside repo/exe folder, never C:)."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / ".hardsub_cache" / "icons" / theme_name
+    return Path(__file__).resolve().parents[3] / ".hardsub_cache" / "icons" / theme_name
+
+
+def _ensure_chevron_icons(theme_name: str) -> tuple[str, str]:
+    """Render crisp up/down chevron PNGs for QSpinBox and QComboBox stylesheets."""
+    p = _THEMES[theme_name]
+    icon_dir = _icon_cache_dir(theme_name)
+    icon_dir.mkdir(parents=True, exist_ok=True)
+    specs = {
+        "up": [(2.0, 6.5), (5.0, 3.2), (8.0, 6.5)],
+        "down": [(2.0, 3.5), (5.0, 6.8), (8.0, 3.5)],
+    }
+    urls: dict[str, str] = {}
+    for name, pts in specs.items():
+        fp = icon_dir / f"chev_{name}.png"
+        pm = QPixmap(10, 10)
+        pm.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pm)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor(p["text_2"]), 1.5)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.drawPolyline([QPointF(x, y) for x, y in pts])
+        painter.end()
+        pm.save(str(fp), "PNG")
+        urls[name] = str(fp).replace("\\", "/")
+    return urls["up"], urls["down"]
+
+
 def _build_stylesheet(theme_name: str) -> str:
     p = _THEMES[theme_name]
+    chev_up_url, chev_down_url = _ensure_chevron_icons(theme_name)
     return f"""
 QWidget {{
     background-color: {p['bg']};
     color: {p['text']};
-    font-family: "Arial", "Noto Sans CJK SC", "Noto Sans CJK TC", "WenQuanYi Zen Hei", sans-serif;
+    font-family: "Segoe UI", "Inter", "IBM Plex Sans", "Noto Sans CJK SC", "Noto Sans CJK TC", sans-serif;
     font-size: {_scaled_size(12)}px;
-    font-weight: bold;
+    font-weight: 400;
 }}
 QFrame#HeaderBar {{
     background-color: {p['header']};
@@ -216,12 +273,12 @@ QFrame#PreviewStage {{
 QFrame#SegTrack {{
     background-color: {p['seg_track']};
     border: 1px solid {p['border']};
-    border-radius: 9px;
+    border-radius: 10px;
 }}
 QFrame#IconBadge {{
     background-color: {p['elev']};
     border: 1px solid {p['border']};
-    border-radius: 10px;
+    border-radius: 8px;
 }}
 QFrame#ValueBox {{
     background-color: {p['inner']};
@@ -240,38 +297,57 @@ QLabel {{
 QLabel#Brand {{
     color: {p['text']};
     font-size: {_scaled_size(14)}px;
+    font-weight: 600;
 }}
 QLabel#PageTitle {{
     color: {p['text']};
     font-size: {_scaled_size(24)}px;
+    font-weight: 600;
 }}
 QLabel#PageSubtitle {{
     color: {p['text_2']};
     font-size: {_scaled_size(12)}px;
-    font-weight: normal;
+    font-weight: 400;
 }}
 QLabel#CardTitle {{
     color: {p['text']};
     font-size: {_scaled_size(13)}px;
+    font-weight: 600;
+}}
+QLabel#SectionHeader {{
+    color: {p['text_2']};
+    font-size: {_scaled_size(12)}px;
+    font-weight: 500;
 }}
 QLabel#Muted {{
     color: {p['muted']};
     font-size: {_scaled_size(11)}px;
-    font-weight: normal;
+    font-weight: 400;
 }}
 QLabel#MutedBold {{
     color: {p['text_2']};
     font-size: {_scaled_size(12)}px;
+    font-weight: 500;
+}}
+QLabel#MonoReadout {{
+    color: {p['text']};
+    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-size: {_scaled_size(12)}px;
+    font-weight: 500;
 }}
 QLabel#EmptyTitle {{
     color: {p['text']};
     font-size: {_scaled_size(14)}px;
+    font-weight: 600;
 }}
 QLabel#StepBadge {{
     background-color: {p['badge_bg']};
     color: {p['badge_fg']};
-    border-radius: 10px;
-    font-size: {_scaled_size(10)}px;
+    border: 1px solid {p['border']};
+    border-radius: 6px;
+    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-size: {_scaled_size(11)}px;
+    font-weight: 600;
 }}
 QLabel#ThumbBox {{
     background-color: {p['inner']};
@@ -282,16 +358,17 @@ QLabel#ThumbBox {{
 QLabel#DotIndicator {{
     color: {p['muted']};
     font-size: {_scaled_size(11)}px;
-    font-weight: normal;
+    font-weight: 400;
 }}
 QPushButton, QToolButton {{
     background-color: {p['elev']};
     color: {p['text']};
     border: 1px solid {p['border']};
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 5px 12px;
-    min-height: 18px;
+    min-height: 20px;
     font-size: {_scaled_size(12)}px;
+    font-weight: 500;
 }}
 QPushButton:hover, QToolButton:hover {{
     background-color: {p['elev_hover']};
@@ -305,8 +382,9 @@ QPushButton#Primary {{
     background-color: {p['primary_bg']};
     color: {p['primary_fg']};
     border: none;
-    border-radius: 7px;
-    padding: 6px 14px;
+    border-radius: 8px;
+    padding: 6px 16px;
+    font-weight: 600;
 }}
 QPushButton#Primary:hover {{
     background-color: {p['primary_hover']};
@@ -316,25 +394,16 @@ QPushButton#Primary:disabled {{
     color: {p['disabled_fg']};
     border: none;
 }}
-QPushButton#OpenVideoBtn {{
-    background-color: #3f3f46;
-    color: #ffffff;
-    border: none;
-    border-radius: 7px;
-    padding: 7px 16px;
-}}
-QPushButton#OpenVideoBtn:hover {{
-    background-color: #52525b;
-}}
 QPushButton#ApproveBtn {{
-    background-color: #16a34a;
+    background-color: {p['green_btn']};
     color: #ffffff;
     border: none;
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 6px 14px;
+    font-weight: 500;
 }}
 QPushButton#ApproveBtn:hover {{
-    background-color: #15803d;
+    background-color: {p['green_btn_hover']};
 }}
 QPushButton#ApproveBtn:disabled {{
     background-color: {p['disabled_bg']};
@@ -345,8 +414,9 @@ QPushButton#Danger {{
     background-color: {p['red_fill']};
     color: #ffffff;
     border: none;
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 6px 14px;
+    font-weight: 500;
 }}
 QPushButton#Danger:hover {{
     background-color: {p['red_hover']};
@@ -357,6 +427,7 @@ QPushButton#SegBtn {{
     border: none;
     border-radius: 6px;
     padding: 5px 14px;
+    font-weight: 400;
 }}
 QPushButton#SegBtn:hover {{
     color: {p['text']};
@@ -368,6 +439,7 @@ QPushButton#SegBtnActive {{
     border: 1px solid {p['border']};
     border-radius: 6px;
     padding: 5px 14px;
+    font-weight: 500;
 }}
 QPushButton#GhostBtn {{
     background-color: transparent;
@@ -375,6 +447,7 @@ QPushButton#GhostBtn {{
     border: 1px solid {p['border']};
     border-radius: 6px;
     padding: 4px 10px;
+    font-weight: 400;
 }}
 QPushButton#GhostBtn:hover {{
     color: {p['text']};
@@ -395,8 +468,9 @@ QMenu {{
     padding: 6px;
 }}
 QMenu::item {{
-    padding: 7px 20px 7px 12px;
+    padding: 6px 18px 6px 12px;
     border-radius: 6px;
+    font-weight: 400;
 }}
 QMenu::item:selected {{
     background-color: {p['elev_hover']};
@@ -411,13 +485,22 @@ QComboBox {{
     background-color: {p['inner']};
     color: {p['text']};
     border: 1px solid {p['border']};
-    border-radius: 7px;
-    padding: 6px 10px;
-    min-height: 18px;
+    border-radius: 8px;
+    padding: 5px 10px;
+    min-height: 20px;
+    font-weight: 400;
+}}
+QComboBox:focus {{
+    border-color: {p['accent']};
 }}
 QComboBox::drop-down {{
     border: none;
-    width: 22px;
+    width: 24px;
+}}
+QComboBox::down-arrow {{
+    image: url("{chev_down_url}");
+    width: 10px;
+    height: 10px;
 }}
 QComboBox QAbstractItemView {{
     background-color: {p['card']};
@@ -443,13 +526,63 @@ QLineEdit, QTextEdit {{
     background-color: {p['inner']};
     color: {p['text']};
     border: 1px solid {p['border']};
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 5px 8px;
+    font-weight: 400;
     selection-background-color: {p['sel_bg']};
     selection-color: {p['sel_fg']};
 }}
+QSpinBox, QDoubleSpinBox {{
+    background-color: {p['inner']};
+    color: {p['text']};
+    border: 1px solid {p['border']};
+    border-radius: 8px;
+    padding: 4px 24px 4px 10px;
+    min-height: 20px;
+    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-weight: 400;
+    selection-background-color: {p['sel_bg']};
+    selection-color: {p['sel_fg']};
+}}
+QSpinBox::up-button, QDoubleSpinBox::up-button,
+QSpinBox::down-button, QDoubleSpinBox::down-button {{
+    subcontrol-origin: border;
+    width: 20px;
+    border-left: 1px solid {p['border']};
+    background-color: {p['elev']};
+}}
+QSpinBox::up-button, QDoubleSpinBox::up-button {{
+    subcontrol-position: top right;
+    border-top-right-radius: 7px;
+    border-bottom: 1px solid {p['border_soft']};
+}}
+QSpinBox::down-button, QDoubleSpinBox::down-button {{
+    subcontrol-position: bottom right;
+    border-bottom-right-radius: 7px;
+}}
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {{
+    background-color: {p['elev_hover']};
+}}
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
+    image: url("{chev_up_url}");
+    width: 10px;
+    height: 10px;
+}}
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
+    image: url("{chev_down_url}");
+    width: 10px;
+    height: 10px;
+}}
+QLineEdit:focus, QTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
+    border-color: {p['accent']};
+}}
+QLineEdit#MonoReadout {{
+    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-size: {_scaled_size(12)}px;
+}}
 QTextEdit {{
-    font-family: "Noto Sans CJK SC", "Noto Sans CJK TC", "Arial", sans-serif;
+    font-family: "Noto Sans CJK SC", "Noto Sans CJK TC", "Segoe UI", sans-serif;
     font-size: {_scaled_size(14)}px;
 }}
 QTableWidget {{
@@ -457,18 +590,36 @@ QTableWidget {{
     alternate-background-color: {p['inner']};
     gridline-color: {p['border_soft']};
     border: none;
-    font-family: "Noto Sans CJK SC", "Noto Sans CJK TC", "Arial", sans-serif;
+    font-family: "Noto Sans CJK SC", "Noto Sans CJK TC", "Segoe UI", sans-serif;
     font-size: {_scaled_size(12)}px;
+    font-weight: 400;
     selection-background-color: {p['sel_bg']};
     selection-color: {p['sel_fg']};
+}}
+QListWidget {{
+    background-color: {p['inner']};
+    color: {p['text']};
+    border: 1px solid {p['border']};
+    border-radius: 8px;
+    padding: 4px;
+    outline: none;
+}}
+QListWidget::item {{
+    padding: 6px 8px;
+    border-radius: 6px;
+}}
+QListWidget::item:selected {{
+    background-color: {p['sel_bg']};
+    color: {p['sel_fg']};
 }}
 QHeaderView::section {{
     background-color: {p['card']};
     color: {p['muted']};
     border: none;
     border-bottom: 1px solid {p['border']};
-    padding: 8px 6px;
+    padding: 8px 8px;
     font-size: {_scaled_size(11)}px;
+    font-weight: 500;
 }}
 QSlider {{
     background: transparent;
@@ -494,12 +645,12 @@ QSlider::handle:horizontal {{
 QProgressBar {{
     background-color: {p['slider_track']};
     border: none;
-    border-radius: 3px;
+    border-radius: 4px;
     height: 6px;
 }}
 QProgressBar::chunk {{
-    background-color: {p['primary_bg']};
-    border-radius: 3px;
+    background-color: {p['accent']};
+    border-radius: 4px;
 }}
 """
 
@@ -653,20 +804,14 @@ class _EnhanceCheckWorker(QThread):
 
 
 class _CornerToast(QFrame):
-    """Dismissible error notification box anchored to the bottom-left corner."""
+    """Dismissible notification banner anchored to the bottom-left corner."""
 
-    def __init__(self, parent: QWidget) -> None:
+    def __init__(self, parent: QWidget, theme_name: str = "dark") -> None:
         super().__init__(parent)
-        self.setStyleSheet(
-            "QFrame { background-color: #2c1414; border: 1px solid #dc2626; "
-            "border-radius: 8px; }"
-            "QLabel { color: #fecaca; background: transparent; border: none; font-weight: bold; }"
-            "QPushButton { background: transparent; color: #fca5a5; border: none; "
-            "padding: 2px 6px; font-weight: bold; }"
-            "QPushButton:hover { color: #ffffff; }"
-        )
+        self._theme_name = theme_name
+        self._last_success = False
         hl = QHBoxLayout(self)
-        hl.setContentsMargins(12, 9, 8, 9)
+        hl.setContentsMargins(12, 8, 8, 8)
         hl.setSpacing(8)
         self._lbl = QLabel()
         self._lbl.setWordWrap(True)
@@ -676,34 +821,33 @@ class _CornerToast(QFrame):
         close_btn.clicked.connect(self.hide)
         hl.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignTop)
 
+        self._apply_toast_style(success=False)
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self.hide)
         self.hide()
 
+    def set_theme(self, theme_name: str) -> None:
+        self._theme_name = theme_name
+        self._apply_toast_style(success=self._last_success)
+
     def _apply_toast_style(self, *, success: bool) -> None:
+        self._last_success = success
+        p = _THEMES.get(self._theme_name, _THEMES["dark"])
         if success:
-            self.setStyleSheet(
-                "QFrame { background-color: #102819; border: 1px solid #16a34a; "
-                "border-radius: 8px; }"
-                "QLabel { color: #bbf7d0; background: transparent; border: none; font-weight: bold; }"
-                "QPushButton { background: transparent; color: #86efac; border: none; "
-                "padding: 2px 6px; font-weight: bold; }"
-                "QPushButton:hover { color: #ffffff; }"
-            )
+            bg, border, fg = p["green_bg"], p["green_border"], p["green_fg"]
         else:
-            self.setStyleSheet(
-                "QFrame { background-color: #2c1414; border: 1px solid #dc2626; "
-                "border-radius: 8px; }"
-                "QLabel { color: #fecaca; background: transparent; border: none; font-weight: bold; }"
-                "QPushButton { background: transparent; color: #fca5a5; border: none; "
-                "padding: 2px 6px; font-weight: bold; }"
-                "QPushButton:hover { color: #ffffff; }"
-            )
+            bg, border, fg = p["red_bg"], p["red_border"], p["red_fg"]
+        self.setStyleSheet(
+            f"QFrame {{ background-color: {bg}; border: 1px solid {border}; border-radius: 8px; }}"
+            f"QLabel {{ color: {fg}; background: transparent; border: none; font-weight: 500; }}"
+            f"QPushButton {{ background: transparent; color: {fg}; border: none; padding: 2px 6px; font-weight: 500; }}"
+            f"QPushButton:hover {{ color: {p['text']}; }}"
+        )
 
     def show_success(self, message: str, duration_ms: int = 5000) -> None:
         self._apply_toast_style(success=True)
-        self._lbl.setText(f"✔  {message}")
+        self._lbl.setText(message)
         self.adjustSize()
         self.reposition()
         self.show()
@@ -712,7 +856,7 @@ class _CornerToast(QFrame):
 
     def show_error(self, message: str, duration_ms: int = 7000) -> None:
         self._apply_toast_style(success=False)
-        self._lbl.setText(f"✖️  {message}")
+        self._lbl.setText(message)
         self.adjustSize()
         self.reposition()
         self.show()
@@ -723,7 +867,7 @@ class _CornerToast(QFrame):
         p = self.parentWidget()
         if p is None:
             return
-        self.move(18, max(18, p.height() - self.height() - 48))
+        self.move(24, max(20, p.height() - self.height() - 48))
 
 
 _SEG_MIME = "application/x-hardsub-segment-row"
@@ -1052,9 +1196,9 @@ class HardSubApp(QMainWindow):
     def _build_header(self) -> QFrame:
         bar = QFrame()
         bar.setObjectName("HeaderBar")
-        bar.setFixedHeight(58)
+        bar.setFixedHeight(56)
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(20, 8, 20, 8)
+        layout.setContentsMargins(24, 8, 24, 8)
         layout.setSpacing(8)
 
         # Left wordmark
@@ -1063,11 +1207,11 @@ class HardSubApp(QMainWindow):
         layout.addWidget(self._brand_lbl)
         layout.addStretch(1)
 
-        # Centered segmented pill: (1) Extract | (2) Review
+        # Centered segmented pill: (1) Extract | (2) Review | (3) Translate | (4) Edit & Export
         seg_track = QFrame()
         seg_track.setObjectName("SegTrack")
         st_l = QHBoxLayout(seg_track)
-        st_l.setContentsMargins(4, 3, 4, 3)
+        st_l.setContentsMargins(4, 4, 4, 4)
         st_l.setSpacing(4)
 
         self._nav_extract_btn = QPushButton()
@@ -1123,16 +1267,15 @@ class HardSubApp(QMainWindow):
         """Minimal 380px grouped Settings popover: General + Extraction (tooltips for details)."""
         self._settings_menu.clear()
         card = QWidget()
-        card.setFixedWidth(380)
-        card.setStyleSheet("background: transparent;")
+        card.setFixedWidth(384)
+        card.setObjectName("TransparentPane")
         cl = QVBoxLayout(card)
-        cl.setContentsMargins(16, 14, 16, 14)
-        cl.setSpacing(10)
+        cl.setContentsMargins(16, 16, 16, 16)
+        cl.setSpacing(12)
 
         def _section_header(attr_name: str) -> QLabel:
             lbl = QLabel()
-            lbl.setObjectName("MutedBold")
-            lbl.setStyleSheet("font-size: 11px; letter-spacing: 0.8px;")
+            lbl.setObjectName("SectionHeader")
             setattr(self, attr_name, lbl)
             return lbl
 
@@ -1286,7 +1429,7 @@ class HardSubApp(QMainWindow):
 
         # ── STAGE 4 EDITOR (visible only when user accesses Stage 4) ──
         self._editor_settings_group = QWidget()
-        self._editor_settings_group.setStyleSheet("background: transparent;")
+        self._editor_settings_group.setObjectName("TransparentPane")
         eg_l = QVBoxLayout(self._editor_settings_group)
         eg_l.setContentsMargins(0, 0, 0, 0)
         eg_l.setSpacing(10)
@@ -1359,12 +1502,12 @@ class HardSubApp(QMainWindow):
     def _build_extract_view(self) -> QWidget:
         page = QWidget()
         outer = QVBoxLayout(page)
-        outer.setContentsMargins(22, 18, 22, 18)
-        outer.setSpacing(14)
+        outer.setContentsMargins(24, 20, 24, 20)
+        outer.setSpacing(16)
 
         # Title area
         hdr = QVBoxLayout()
-        hdr.setSpacing(3)
+        hdr.setSpacing(4)
         self._extract_title_lbl = QLabel()
         self._extract_title_lbl.setObjectName("PageTitle")
         hdr.addWidget(self._extract_title_lbl)
@@ -1375,7 +1518,7 @@ class HardSubApp(QMainWindow):
 
         # Two-column content
         row = QHBoxLayout()
-        row.setSpacing(14)
+        row.setSpacing(16)
 
         # Left card: Video preview
         left = QFrame()
@@ -1397,7 +1540,7 @@ class HardSubApp(QMainWindow):
         ll.addWidget(_divider())
 
         stage_wrap = QWidget()
-        stage_wrap.setStyleSheet("background: transparent;")
+        stage_wrap.setObjectName("TransparentPane")
         sw_l = QVBoxLayout(stage_wrap)
         sw_l.setContentsMargins(12, 12, 12, 10)
         sw_l.setSpacing(10)
@@ -1431,13 +1574,8 @@ class HardSubApp(QMainWindow):
         el.addWidget(self._empty_video_hint)
 
         self._btn_open_video = QPushButton()
-        self._btn_open_video.setObjectName("OpenVideoBtn")
-        self._btn_open_video.setStyleSheet(
-            "QPushButton { background-color: #3f3f46; color: #ffffff; border: none; "
-            "border-radius: 7px; padding: 7px 16px; font-weight: bold; } "
-            "QPushButton:hover { background-color: #52525b; }"
-        )
-        self._btn_open_video.setMinimumHeight(34)
+        self._btn_open_video.setObjectName("Primary")
+        self._btn_open_video.setMinimumHeight(36)
         self._btn_open_video.clicked.connect(self._open_video)
         el.addSpacing(4)
         el.addWidget(self._btn_open_video, 0, Qt.AlignmentFlag.AlignCenter)
@@ -1450,14 +1588,15 @@ class HardSubApp(QMainWindow):
 
         # Bottom scrubber row
         scrub = QHBoxLayout()
-        scrub.setSpacing(10)
-        self._scrub_play_lbl = QLabel("▷")
-        self._scrub_play_lbl.setObjectName("Muted")
+        scrub.setSpacing(12)
+        self._scrub_play_lbl = QLabel()
+        self._scrub_play_lbl.setFixedSize(16, 16)
+        self._scrub_play_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         scrub.addWidget(self._scrub_play_lbl)
 
         self._scrub_time_lbl = QLabel("00:00:00")
-        self._scrub_time_lbl.setObjectName("Muted")
-        self._scrub_time_lbl.setMinimumWidth(62)
+        self._scrub_time_lbl.setObjectName("MonoReadout")
+        self._scrub_time_lbl.setMinimumWidth(64)
         scrub.addWidget(self._scrub_time_lbl)
 
         self._scrub_slider = QSlider(Qt.Orientation.Horizontal)
@@ -1549,8 +1688,9 @@ class HardSubApp(QMainWindow):
         fps_box = QFrame()
         fps_box.setObjectName("ValueBox")
         fb_l = QHBoxLayout(fps_box)
-        fb_l.setContentsMargins(10, 3, 10, 3)
+        fb_l.setContentsMargins(10, 4, 10, 4)
         self._fps_val_lbl = QLabel("2.0")
+        self._fps_val_lbl.setObjectName("MonoReadout")
         fb_l.addWidget(self._fps_val_lbl)
         fps_row.addWidget(fps_box)
         self._fps_unit_lbl = QLabel("fps")
@@ -1575,8 +1715,9 @@ class HardSubApp(QMainWindow):
         sens_box = QFrame()
         sens_box.setObjectName("ValueBox")
         sb_l = QHBoxLayout(sens_box)
-        sb_l.setContentsMargins(10, 3, 10, 3)
+        sb_l.setContentsMargins(10, 4, 10, 4)
         self._sens_val_lbl = QLabel("15")
+        self._sens_val_lbl.setObjectName("MonoReadout")
         sb_l.addWidget(self._sens_val_lbl)
         sens_row.addWidget(sens_box)
         sens_cap_lbl = QLabel("/ 20")
@@ -1621,7 +1762,7 @@ class HardSubApp(QMainWindow):
 
         # Running controls (Pause / Stop)
         self._run_ctrl_row = QWidget()
-        self._run_ctrl_row.setStyleSheet("background: transparent;")
+        self._run_ctrl_row.setObjectName("TransparentPane")
         rc_l = QHBoxLayout(self._run_ctrl_row)
         rc_l.setContentsMargins(0, 0, 0, 0)
         rc_l.setSpacing(6)
@@ -1644,13 +1785,13 @@ class HardSubApp(QMainWindow):
     def _build_review_view(self) -> QWidget:
         page = QWidget()
         outer = QVBoxLayout(page)
-        outer.setContentsMargins(22, 18, 22, 18)
-        outer.setSpacing(14)
+        outer.setContentsMargins(24, 20, 24, 20)
+        outer.setSpacing(16)
 
         # Header row: title left + Export dropdown right
         hdr_row = QHBoxLayout()
         hdr_txt = QVBoxLayout()
-        hdr_txt.setSpacing(3)
+        hdr_txt.setSpacing(4)
         self._review_title_lbl = QLabel()
         self._review_title_lbl.setObjectName("PageTitle")
         hdr_txt.addWidget(self._review_title_lbl)
@@ -1681,7 +1822,7 @@ class HardSubApp(QMainWindow):
 
         # Two cards: Subtitles (left ~62%) | Subtitle inspector (right ~38%)
         split = QHBoxLayout()
-        split.setSpacing(14)
+        split.setSpacing(16)
 
         left = QFrame()
         left.setObjectName("Card")
@@ -1738,7 +1879,7 @@ class HardSubApp(QMainWindow):
 
         # Empty table page
         empty_rev = QWidget()
-        empty_rev.setStyleSheet("background: transparent;")
+        empty_rev.setObjectName("TransparentPane")
         er_l = QVBoxLayout(empty_rev)
         er_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
         er_l.setSpacing(10)
@@ -1803,7 +1944,7 @@ class HardSubApp(QMainWindow):
         self._inspector_stack = QStackedWidget()
         # Empty inspector page
         empty_ins = QWidget()
-        empty_ins.setStyleSheet("background: transparent;")
+        empty_ins.setObjectName("TransparentPane")
         ei_l = QVBoxLayout(empty_ins)
         ei_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
         ei_l.setSpacing(10)
@@ -1828,7 +1969,7 @@ class HardSubApp(QMainWindow):
 
         # Populated inspector page
         ins = QWidget()
-        ins.setStyleSheet("background: transparent;")
+        ins.setObjectName("TransparentPane")
         il = QVBoxLayout(ins)
         il.setContentsMargins(16, 14, 16, 14)
         il.setSpacing(10)
@@ -1844,16 +1985,18 @@ class HardSubApp(QMainWindow):
         il.addWidget(self._reason_label)
 
         ts_grid = QGridLayout()
-        ts_grid.setSpacing(6)
+        ts_grid.setSpacing(8)
         self._start_lbl = QLabel()
         self._start_lbl.setObjectName("Muted")
         ts_grid.addWidget(self._start_lbl, 0, 0)
         self._edit_start = QLineEdit()
+        self._edit_start.setObjectName("MonoReadout")
         ts_grid.addWidget(self._edit_start, 0, 1)
         self._end_lbl = QLabel()
         self._end_lbl.setObjectName("Muted")
         ts_grid.addWidget(self._end_lbl, 0, 2)
         self._edit_end = QLineEdit()
+        self._edit_end.setObjectName("MonoReadout")
         ts_grid.addWidget(self._edit_end, 0, 3)
         il.addLayout(ts_grid)
 
@@ -1861,15 +2004,9 @@ class HardSubApp(QMainWindow):
         il.addWidget(self._edit_text, 1)
 
         btns = QGridLayout()
-        btns.setSpacing(6)
+        btns.setSpacing(8)
         self._btn_approve_next = QPushButton()
         self._btn_approve_next.setObjectName("ApproveBtn")
-        self._btn_approve_next.setStyleSheet(
-            "QPushButton { background-color: #16a34a; color: #ffffff; border: none; "
-            "border-radius: 7px; padding: 6px 14px; font-weight: bold; } "
-            "QPushButton:hover { background-color: #15803d; } "
-            "QPushButton:disabled { background-color: #27272a; color: #71717a; border: none; }"
-        )
         self._btn_approve_next.clicked.connect(self._approve_and_next)
         btns.addWidget(self._btn_approve_next, 0, 0)
         self._btn_save_edit = QPushButton()
@@ -1877,11 +2014,6 @@ class HardSubApp(QMainWindow):
         btns.addWidget(self._btn_save_edit, 0, 1)
         self._btn_delete = QPushButton()
         self._btn_delete.setObjectName("Danger")
-        self._btn_delete.setStyleSheet(
-            "QPushButton { background-color: #dc2626; color: #ffffff; border: none; "
-            "border-radius: 7px; padding: 6px 14px; font-weight: bold; } "
-            "QPushButton:hover { background-color: #b91c1c; }"
-        )
         self._btn_delete.clicked.connect(self._delete_current)
         btns.addWidget(self._btn_delete, 1, 0)
         self._btn_jump = QPushButton()
@@ -1976,7 +2108,7 @@ class HardSubApp(QMainWindow):
 
         # Split: 2-col Approved subtitles table (left) | Focused Inspector (right)
         split = QHBoxLayout()
-        split.setSpacing(14)
+        split.setSpacing(16)
 
         left = QFrame()
         left.setObjectName("Card")
@@ -1995,7 +2127,7 @@ class HardSubApp(QMainWindow):
 
         self._tr_table_stack = QStackedWidget()
         empty_tr = QWidget()
-        empty_tr.setStyleSheet("background: transparent;")
+        empty_tr.setObjectName("TransparentPane")
         et_l = QVBoxLayout(empty_tr)
         et_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
         et_l.setSpacing(10)
@@ -2063,7 +2195,7 @@ class HardSubApp(QMainWindow):
 
         self._tr_ins_stack = QStackedWidget()
         empty_ins = QWidget()
-        empty_ins.setStyleSheet("background: transparent;")
+        empty_ins.setObjectName("TransparentPane")
         ei_l = QVBoxLayout(empty_ins)
         ei_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
         ei_l.setSpacing(10)
@@ -2506,6 +2638,8 @@ class HardSubApp(QMainWindow):
         p = _THEMES[self._theme]
         self._roi_canvas.set_theme(self._theme == "dark")
         self._table.set_theme(self._theme == "dark")
+        self._toast.set_theme(self._theme)
+        self._editor_tab.set_theme_tokens(p)
         self._style_lang_popup()
 
         # Update segmented appearance buttons inside Settings popover
@@ -2531,6 +2665,7 @@ class HardSubApp(QMainWindow):
         self._tr_inspect_icon_lbl.setPixmap(
             _make_vector_icon("search", p["text_2"], 20).pixmap(20, 20)
         )
+        self._scrub_play_lbl.setPixmap(_make_vector_icon("play", p["muted"], 14).pixmap(14, 14))
         self._btn_reset.setIcon(_make_vector_icon("reset", p["text_2"], 14))
         self._btn_session.setIcon(_make_vector_icon("folder", p["text"], 15))
         self._btn_session.setIconSize(QSize(15, 15))

@@ -86,6 +86,27 @@ class TTSWorker(QThread):
                 self.failed.emit(str(exc))
 
 
+_DEFAULT_TOKENS = {
+    "bg": "#121214",
+    "card": "#18181B",
+    "inner": "#101012",
+    "elev": "#222226",
+    "elev_hover": "#2C2C31",
+    "border": "#28282D",
+    "border_soft": "#202024",
+    "text": "#EDEDEF",
+    "text_2": "#A1A1AA",
+    "muted": "#85858E",
+    "accent": "#E09F3E",
+    "primary_bg": "#EDEDEF",
+    "primary_hover": "#FFFFFF",
+    "primary_fg": "#121214",
+    "disabled_bg": "#1E1E22",
+    "disabled_fg": "#64646C",
+    "slider_track": "#2B2B31",
+}
+
+
 class TTSOptionsDialog(QDialog):
     """Dialog configuring CapCut TTS voice, timing options, and running sync."""
 
@@ -97,6 +118,7 @@ class TTSOptionsDialog(QDialog):
         timeline_offset_ms: int = 0,
         source_in_ms: int = 0,
         clip_duration_ms: int | None = None,
+        theme_tokens: dict[str, str] | None = None,
         t_fn: Callable[[str], str] | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -105,6 +127,9 @@ class TTSOptionsDialog(QDialog):
         self._timeline_offset_ms = timeline_offset_ms
         self._source_in_ms = source_in_ms
         self._clip_duration_ms = clip_duration_ms
+        self._p = dict(_DEFAULT_TOKENS)
+        if theme_tokens:
+            self._p.update(theme_tokens)
         self._t_fn = t_fn
         self._worker: TTSWorker | None = None
         self._result: TTSResult | None = None
@@ -129,85 +154,110 @@ class TTSOptionsDialog(QDialog):
         return self._result
 
     def _apply_theme(self) -> None:
+        p = self._p
         self.setStyleSheet(
-            """
-            QDialog {
-                background-color: #111318;
-                color: #f1f5f9;
-            }
-            QLabel {
-                color: #e2e8f0;
-                font-size: 13px;
-            }
-            QLabel#subtitleLabel {
-                color: #94a3b8;
+            f"""
+            QDialog {{
+                background-color: {p['card']};
+                color: {p['text']};
+                border: 1px solid {p['border']};
+            }}
+            QLabel {{
+                color: {p['text']};
                 font-size: 12px;
-            }
-            QComboBox, QLineEdit, QPlainTextEdit {
-                background-color: #1b1f29;
-                color: #f8fafc;
-                border: 1px solid #334155;
-                border-radius: 5px;
-                padding: 5px 8px;
-                font-size: 13px;
-            }
-            QComboBox:focus, QLineEdit:focus {
-                border-color: #3b82f6;
-            }
-            QCheckBox {
-                color: #e2e8f0;
-                spacing: 6px;
-                font-size: 13px;
-            }
-            QProgressBar {
-                background-color: #1b1f29;
-                border: 1px solid #334155;
-                border-radius: 5px;
-                text-align: center;
-                color: #f8fafc;
-                height: 20px;
-            }
-            QProgressBar::chunk {
-                background-color: #2563eb;
+                font-weight: 400;
+                background: transparent;
+            }}
+            QLabel#subtitleLabel {{
+                color: {p['text_2']};
+                font-size: 12px;
+            }}
+            QLabel#monoStatus {{
+                color: {p['text_2']};
+                font-family: "Consolas", "Cascadia Mono", monospace;
+                font-size: 12px;
+                font-weight: 500;
+            }}
+            QLineEdit, QPlainTextEdit {{
+                background-color: {p['inner']};
+                color: {p['text']};
+                border: 1px solid {p['border']};
+                border-radius: 8px;
+                padding: 6px 10px;
+                font-size: 12px;
+            }}
+            QComboBox {{
+                background-color: {p['elev']};
+                color: {p['text']};
+                border: 1px solid {p['border']};
+                border-radius: 8px;
+                padding: 5px 10px;
+                font-size: 12px;
+            }}
+            QPlainTextEdit {{
+                font-family: "Consolas", "Cascadia Mono", monospace;
+                font-size: 11px;
+            }}
+            QComboBox:focus, QLineEdit:focus {{
+                border-color: {p['accent']};
+            }}
+            QCheckBox {{
+                color: {p['text']};
+                spacing: 8px;
+                font-size: 12px;
+                background: transparent;
+            }}
+            QProgressBar {{
+                background-color: {p['slider_track']};
+                border: none;
                 border-radius: 4px;
-            }
-            QPushButton {
-                background-color: #1e293b;
-                color: #f8fafc;
-                border: 1px solid #475569;
-                border-radius: 5px;
+                text-align: center;
+                color: {p['text']};
+                height: 16px;
+                font-family: "Consolas", monospace;
+                font-size: 11px;
+            }}
+            QProgressBar::chunk {{
+                background-color: {p['accent']};
+                border-radius: 4px;
+            }}
+            QPushButton {{
+                background-color: {p['elev']};
+                color: {p['text']};
+                border: 1px solid {p['border']};
+                border-radius: 8px;
                 padding: 6px 14px;
-                font-size: 13px;
+                font-size: 12px;
+                font-weight: 500;
+            }}
+            QPushButton:hover {{
+                background-color: {p['elev_hover']};
+            }}
+            QPushButton#primaryBtn {{
+                background-color: {p['primary_bg']};
+                border: none;
+                color: {p['primary_fg']};
                 font-weight: 600;
-            }
-            QPushButton:hover {
-                background-color: #334155;
-            }
-            QPushButton#primaryBtn {
-                background-color: #2563eb;
-                border-color: #3b82f6;
-                color: #ffffff;
-            }
-            QPushButton#primaryBtn:hover {
-                background-color: #1d4ed8;
-            }
-            QPushButton#primaryBtn:disabled {
-                background-color: #1e3a5f;
-                color: #94a3b8;
-                border-color: #334155;
-            }
+            }}
+            QPushButton#primaryBtn:hover {{
+                background-color: {p['primary_hover']};
+            }}
+            QPushButton#primaryBtn:disabled {{
+                background-color: {p['disabled_bg']};
+                color: {p['disabled_fg']};
+            }}
             """
         )
 
     def _build_ui(self, default_output_path: str) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 16)
+        root.setContentsMargins(20, 16, 20, 16)
         root.setSpacing(12)
 
         subtitle = QLabel(
             self._tr(
                 "ed_tts_subtitle",
-                "Synthesize timeline-synced speech from T1 subtitles and place it on track A2.",
+                "Synthesize timeline-synced speech from T1 subtitles onto track A2",
             )
         )
         subtitle.setObjectName("subtitleLabel")
@@ -215,7 +265,7 @@ class TTSOptionsDialog(QDialog):
         root.addWidget(subtitle)
 
         form = QFormLayout()
-        form.setSpacing(10)
+        form.setSpacing(12)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
         self._lang_combo = QComboBox()
@@ -248,7 +298,7 @@ class TTSOptionsDialog(QDialog):
         out_row = QHBoxLayout()
         out_row.setSpacing(8)
         self._output_edit = QLineEdit(default_output_path)
-        self._browse_btn = QPushButton(self._tr("ed_tts_browse", "Browse..."))
+        self._browse_btn = QPushButton(self._tr("ed_tts_browse", "Browse"))
         self._browse_btn.clicked.connect(self._on_browse_output)
         out_row.addWidget(self._output_edit, 1)
         out_row.addWidget(self._browse_btn)
@@ -258,6 +308,7 @@ class TTSOptionsDialog(QDialog):
 
         cue_count = sum(1 for seg in self._segments if (seg.translated_text or seg.text or "").strip())
         self._status_label = QLabel(f"0 / {cue_count} cues")
+        self._status_label.setObjectName("monoStatus")
         root.addWidget(self._status_label)
 
         self._progress_bar = QProgressBar()
@@ -274,7 +325,7 @@ class TTSOptionsDialog(QDialog):
         btn_row.addStretch(1)
         self._cancel_btn = QPushButton(self._tr("ed_tts_cancel", "Cancel"))
         self._cancel_btn.clicked.connect(self._on_cancel_clicked)
-        self._start_btn = QPushButton(self._tr("ed_tts_start", "Generate & Add to A2"))
+        self._start_btn = QPushButton(self._tr("ed_tts_start", "Generate + Add to A2"))
         self._start_btn.setObjectName("primaryBtn")
         self._start_btn.clicked.connect(self._on_start_clicked)
         if cue_count == 0:

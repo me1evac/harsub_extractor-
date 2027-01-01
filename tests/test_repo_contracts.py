@@ -60,6 +60,7 @@ def test_pyinstaller_spec_covers_all_package_modules() -> None:
     assert not missing, f"Modules missing from hardsub_extractor.spec hiddenimports: {missing}"
     assert '"locales"' in spec_text
     assert '"configs"' in spec_text
+    assert '"Plugs-In"' in spec_text
 
 
 def test_configs_json_schemas_valid() -> None:

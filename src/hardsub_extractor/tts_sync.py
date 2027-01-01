@@ -257,7 +257,7 @@ def run_timeline_synced_tts(
                 total_cues=total_cues,
                 current_batch=total_batches,
                 total_batches=total_batches,
-                message=f"Done! {total_cues} cues synced ({sped_up} sped up) in {elapsed:.1f}s.",
+                message=f"Done: {total_cues} cues synced ({sped_up} sped up) in {elapsed:.1f}s.",
             )
         )
     return TTSResult(

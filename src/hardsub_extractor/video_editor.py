@@ -14,10 +14,12 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
 
+from .effect_plugins import get_effect_plugin
 from .models import ReviewStatus, SubtitleSegment
 from .pipeline import find_ffmpeg
 
@@ -117,12 +119,14 @@ class BlurMask:
     w: float = 0.72
     h: float = 0.16
     has_blur: bool = False
+    effect_id: str = "gaussian_blur"
     blur_sigma: float = 12.0
     feather: int = 4
     opacity: float = 0.95
     start_ms: int | None = None
     end_ms: int | None = None
     enabled: bool = True
+    params: dict[str, Any] = field(default_factory=dict)
 
     def clamped(self) -> BlurMask:
         x = max(0.0, min(0.95, float(self.x)))
@@ -137,12 +141,14 @@ class BlurMask:
             w=w,
             h=h,
             has_blur=bool(self.has_blur),
+            effect_id=str(self.effect_id or "gaussian_blur"),
             blur_sigma=max(0.0, min(60.0, float(self.blur_sigma))),
             feather=max(0, min(40, int(self.feather))),
             opacity=max(0.05, min(1.0, float(self.opacity))),
             start_ms=self.start_ms,
             end_ms=self.end_ms,
             enabled=bool(self.enabled),
+            params=dict(self.params),
         )
 
     def is_active_at(self, time_ms: int) -> bool:
@@ -163,12 +169,14 @@ class BlurMask:
             "w": self.w,
             "h": self.h,
             "has_blur": self.has_blur,
+            "effect_id": self.effect_id,
             "blur_sigma": self.blur_sigma,
             "feather": self.feather,
             "opacity": self.opacity,
             "start_ms": self.start_ms,
             "end_ms": self.end_ms,
             "enabled": self.enabled,
+            "params": dict(self.params),
         }
 
     @classmethod
@@ -181,12 +189,14 @@ class BlurMask:
             w=float(data.get("w", 0.72)),  # type: ignore[arg-type]
             h=float(data.get("h", 0.16)),  # type: ignore[arg-type]
             has_blur=bool(data.get("has_blur", False)),
+            effect_id=str(data.get("effect_id") or "gaussian_blur"),
             blur_sigma=float(data.get("blur_sigma", 12.0)),  # type: ignore[arg-type]
             feather=int(data.get("feather", 4)),  # type: ignore[arg-type]
             opacity=float(data.get("opacity", 0.95)),  # type: ignore[arg-type]
             start_ms=int(data["start_ms"]) if data.get("start_ms") is not None else None,  # type: ignore[arg-type]
             end_ms=int(data["end_ms"]) if data.get("end_ms") is not None else None,  # type: ignore[arg-type]
             enabled=bool(data.get("enabled", True)),
+            params=dict(data["params"]) if isinstance(data.get("params"), dict) else {},
         ).clamped()
 
 
@@ -657,21 +667,24 @@ def build_ffmpeg_export_command(
     fc_parts.append(f"{v_in}{','.join(v_ops)}[vbase]")
     cur_v = "[vbase]"
 
-    # Chain active Gaussian Blur masks
+    # Chain active effect plugin masks from Plugs-In/
     active_masks = [m.clamped() for m in project.masks if m.has_blur and m.enabled]
     for i, m in enumerate(active_masks):
+        plugin = get_effect_plugin(m.effect_id or "gaussian_blur")
+        if plugin is None:
+            continue
         mx = max(0, min(out_w - 4, int(round(m.x * out_w))))
         my = max(0, min(out_h - 4, int(round(m.y * out_h))))
         mw = max(4, min(out_w - mx, int(round(m.w * out_w))))
         mh = max(4, min(out_h - my, int(round(m.h * out_h))))
         mw -= mw % 2
         mh -= mh % 2
-        sigma = max(0.5, float(m.blur_sigma))
         main_lbl = f"[vm{i}]"
         blur_lbl = f"[vb{i}]"
         out_lbl = f"[vo{i}]"
         fc_parts.append(f"{cur_v}split=2{main_lbl}{blur_lbl}")
-        blur_chain = f"{blur_lbl}crop={mw}:{mh}:{mx}:{my},gblur=sigma={sigma:.2f}"
+        filter_expr = plugin.build_ffmpeg_filter(m)
+        blur_chain = f"{blur_lbl}crop={mw}:{mh}:{mx}:{my},{filter_expr}"
         if m.opacity < 0.999:
             blur_chain += f",format=yuva420p,colorchannelmixer=aa={m.opacity:.2f}"
         blur_chain += f"[bpatch{i}]"
@@ -819,7 +832,7 @@ def render_masks_on_frame(
     masks: list[BlurMask],
     time_ms: int,
 ) -> np.ndarray:
-    """Apply active Gaussian Blur masks (with feather & opacity) to an OpenCV BGR frame."""
+    """Apply active mask effect plugins (with feather & opacity) to an OpenCV BGR frame."""
     active = [m.clamped() for m in masks if m.is_active_at(time_ms)]
     if not active or frame_bgr is None or frame_bgr.size == 0:
         return frame_bgr
@@ -827,6 +840,9 @@ def render_masks_on_frame(
     out = frame_bgr.copy()
     fh, fw = out.shape[:2]
     for m in active:
+        plugin = get_effect_plugin(m.effect_id or "gaussian_blur")
+        if plugin is None:
+            continue
         x1 = max(0, min(fw - 1, int(round(m.x * fw))))
         y1 = max(0, min(fh - 1, int(round(m.y * fh))))
         x2 = max(x1 + 1, min(fw, int(round((m.x + m.w) * fw))))
@@ -835,10 +851,7 @@ def render_masks_on_frame(
         if roi.size == 0:
             continue
 
-        sigma = max(0.5, float(m.blur_sigma))
-        ksize = int(round(sigma * 2.5)) * 2 + 1
-        ksize = max(3, min(45, ksize))
-        blurred = cv2.GaussianBlur(roi, (ksize, ksize), sigmaX=sigma, sigmaY=sigma)
+        blurred = plugin.apply_preview_roi(roi, m)
 
         if m.feather <= 0 and m.opacity >= 0.99:
             out[y1:y2, x1:x2] = blurred

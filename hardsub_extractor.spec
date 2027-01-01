@@ -11,6 +11,7 @@ src_dir = os.path.join(project_dir, "src")
 
 datas = [
     (os.path.join(project_dir, "locales"), "locales"),
+    (os.path.join(project_dir, "Plugs-In"), "Plugs-In"),
     (os.path.join(src_dir, "capcut_tts_api", "Voice.json"), "capcut_tts_api"),
 ]
 configs_local = os.path.join(project_dir, "configs")
@@ -25,6 +26,7 @@ binaries += collect_dynamic_libs("onnxruntime")
 
 hiddenimports = [
     "hardsub_extractor",
+    "hardsub_extractor.effect_plugins",
     "hardsub_extractor.gui.app",
     "hardsub_extractor.gui.editor_tab",
     "hardsub_extractor.gui.export_dialog",
