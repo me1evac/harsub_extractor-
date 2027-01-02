@@ -138,6 +138,7 @@ class ExtractionConfig:
     optimize_mode: bool = False  # Hybrid smart chunking + faster decode/refine tuning
     optimize_profile: OptimizeProfile = "balanced"
     accuracy_mode: AccuracyMode = "balanced"
+    max_ram_mb: int = 2048  # Native engine RAM governor budget (capped at 50% physical RAM)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -160,6 +161,11 @@ class ExtractionConfig:
             raw["optimize_profile"] = "balanced"
         if raw.get("accuracy_mode") not in _VALID_ACCURACY_MODES:
             raw["accuracy_mode"] = "balanced"
+        if "max_ram_mb" in raw:
+            try:
+                raw["max_ram_mb"] = max(512, int(raw["max_ram_mb"]))
+            except (TypeError, ValueError):
+                raw["max_ram_mb"] = 2048
         return cls(**raw)
 
 
@@ -242,6 +248,9 @@ class ExtractionStats:
     stage: ExtractionStage = ""
     stage_curr: int = 0
     stage_total: int = 0
+    ram_used_mb: int = 0
+    ram_limit_mb: int = 2048
+    native_core: bool = False
 
     @property
     def skip_rate_pct(self) -> float:

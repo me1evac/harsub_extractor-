@@ -11,6 +11,13 @@ import cv2
 import numpy as np
 
 from .models import ROIRect
+from .native_bridge import (
+    native_build_subtitle_mask,
+    native_compute_sharpness,
+    native_has_subtitle_like_content,
+    native_measure_mask_change,
+    native_measure_mask_change_stable,
+)
 
 
 def crop_roi(frame: np.ndarray, roi: ROIRect) -> np.ndarray:
@@ -40,6 +47,9 @@ def build_subtitle_mask(roi_bgr: np.ndarray) -> np.ndarray:
        so bright solid objects (white shirts, sky, bright floor, shoes/feet) are rejected!
     3. Resize to a compact strip (height=48, width<=240) so comparisons take microseconds.
     """
+    native = native_build_subtitle_mask(roi_bgr)
+    if native is not None:
+        return native
     h, w = roi_bgr.shape[:2]
     sig_h = 48
     sig_w = max(48, min(240, int(round(w * (sig_h / max(1, h))))))
@@ -72,6 +82,9 @@ def has_subtitle_like_content(mask: np.ndarray, *, min_ratio: float = 0.004) -> 
     """Fast geometry check: reject blank frames and tiny stray blobs (e.g. feet edge)."""
     if mask.size == 0:
         return False
+    native = native_has_subtitle_like_content(mask, min_ratio=min_ratio)
+    if native is not None:
+        return native
     nonzero = int(np.count_nonzero(mask))
     ratio = nonzero / float(mask.size)
     if ratio < min_ratio:
@@ -93,6 +106,9 @@ def measure_mask_change(prev_mask: np.ndarray | None, curr_mask: np.ndarray) -> 
     """
     if prev_mask is None or prev_mask.shape != curr_mask.shape:
         return 100.0
+    native = native_measure_mask_change(prev_mask, curr_mask)
+    if native is not None:
+        return native
     p_bool = prev_mask > 0
     c_bool = curr_mask > 0
     union = int(np.count_nonzero(p_bool | c_bool))
@@ -107,6 +123,9 @@ def measure_mask_change_stable(prev_mask: np.ndarray | None, curr_mask: np.ndarr
     """Jitter-tolerant mask change (0..100) using 1px dilation to absorb codec noise."""
     if prev_mask is None or prev_mask.shape != curr_mask.shape:
         return 100.0
+    native = native_measure_mask_change_stable(prev_mask, curr_mask)
+    if native is not None:
+        return native
     k3 = np.ones((3, 3), dtype=np.uint8)
     p_dil = cv2.dilate(prev_mask, k3, iterations=1) > 0
     c_dil = cv2.dilate(curr_mask, k3, iterations=1) > 0
@@ -119,6 +138,9 @@ def measure_mask_change_stable(prev_mask: np.ndarray | None, curr_mask: np.ndarr
 
 def compute_sharpness(roi_bgr: np.ndarray) -> float:
     """Variance of Laplacian sharpness metric to pick the cleanest frame of an event."""
+    native = native_compute_sharpness(roi_bgr)
+    if native is not None:
+        return native
     gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
     small = cv2.resize(gray, (min(320, gray.shape[1]), min(64, gray.shape[0])), interpolation=cv2.INTER_AREA)
     return float(cv2.Laplacian(small, cv2.CV_64F).var())

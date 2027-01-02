@@ -229,5 +229,7 @@
   "ed_effects_hint": "Drag an effect onto a mask on Program Monitor or Timeline",
   "ed_effects_apply": "Apply Effect to Selected Mask",
   "ed_effects_empty": "No valid plugins found in Plugs-In",
-  "ed_effects_reload_tip": "Rescan Plugs-In folder"
+  "ed_effects_reload_tip": "Rescan Plugs-In folder",
+  "ram_limit_label": "Max RAM Cap",
+  "ram_limit_hint": "Max RAM for extraction buffer & cache (512 MB up to 50% of physical RAM: {max_cap} MB max; system {total} MB)"
 }

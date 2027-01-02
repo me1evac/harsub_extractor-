@@ -236,6 +236,37 @@ def _pick_best_text(candidates: list[tuple[str, float]]) -> str:
     )
 
 
+def _is_touching_single_char_glitch(
+    key_a: str,
+    conf_a: float,
+    dur_a: int,
+    key_b: str,
+    conf_b: float,
+    dur_b: int,
+    conf_threshold: float,
+    min_duration_ms: int,
+) -> bool:
+    """Detect when touching segments are 1-char OCR variants of the same subtitle.
+
+    Matches:
+    - A low-confidence 2..6 char misread touching a confident sibling (e.g. '福狂' 0.58 -> '猖狂' 0.89).
+    - A short micro-split (< min_duration_ms, e.g. 100ms) on >=3 char lines differing by 1 char
+      in the same slot due to a flashy background (e.g. '好端端的' 100ms -> '好瑞端的' 500ms).
+    """
+    if not key_a or not key_b or len(key_a) != len(key_b) or len(key_a) < 2 or len(key_a) > 6:
+        return False
+    same_pos = sum(1 for ca, cb in zip(key_a, key_b, strict=True) if ca == cb)
+    min_match = 1 if len(key_a) == 2 else len(key_a) - 1
+    if same_pos < min_match:
+        return False
+
+    low_c = min(conf_a, conf_b)
+    high_c = max(conf_a, conf_b)
+    if low_c < conf_threshold and high_c >= conf_threshold:
+        return True
+    return len(key_a) >= 3 and min(dur_a, dur_b) < min_duration_ms
+
+
 def coalesce_segments(
     segments: list[SubtitleSegment],
     config: ExtractionConfig,
@@ -265,17 +296,31 @@ def coalesce_segments(
                 and (shorter / float(longer)) >= 0.65
                 and (key_a in key_b or key_b in key_a)
             )
-            if sim >= thr or is_sub:
+            is_glitch = gap <= 150 and _is_touching_single_char_glitch(
+                key_a,
+                prev.confidence,
+                prev.duration_ms,
+                key_b,
+                seg.confidence,
+                seg.duration_ms,
+                config.confidence_threshold,
+                config.min_duration_ms,
+            )
+            if sim >= thr or is_sub or is_glitch:
                 keep_new = (
                     (len(key_b) > len(key_a) and seg.confidence >= prev.confidence - 0.08)
                     or (len(key_b) == len(key_a) and seg.confidence > prev.confidence)
                 )
                 prev.text = clean_subtitle_text(seg.text if keep_new else prev.text)
                 total_w = max(1, prev.ocr_count + seg.ocr_count)
-                weighted_conf = (
-                    prev.confidence * max(1, prev.ocr_count)
-                    + seg.confidence * max(1, seg.ocr_count)
-                ) / float(total_w)
+                if is_glitch and sim < thr:
+                    # Do not let a low-confidence flashed frame drag down the clean reading.
+                    weighted_conf = max(prev.confidence, seg.confidence)
+                else:
+                    weighted_conf = (
+                        prev.confidence * max(1, prev.ocr_count)
+                        + seg.confidence * max(1, seg.ocr_count)
+                    ) / float(total_w)
                 prev.end_ms = max(prev.end_ms, seg.end_ms)
                 prev.confidence = round(weighted_conf, 4)
                 prev.ocr_count = total_w

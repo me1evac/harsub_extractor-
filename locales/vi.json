@@ -229,5 +229,7 @@
   "ed_effects_hint": "Kéo hiệu ứng thả vào mask trên Màn hình hoặc Timeline",
   "ed_effects_apply": "Áp dụng hiệu ứng cho Mask đang chọn",
   "ed_effects_empty": "Chưa có plugin hợp lệ trong Plugs-In",
-  "ed_effects_reload_tip": "Quét lại thư mục Plugs-In"
+  "ed_effects_reload_tip": "Quét lại thư mục Plugs-In",
+  "ram_limit_label": "Giới hạn RAM",
+  "ram_limit_hint": "Giới hạn RAM tối đa cho bộ đệm trích xuất (512 MB đến tối đa 50% RAM máy: {max_cap} MB; hệ thống {total} MB)"
 }

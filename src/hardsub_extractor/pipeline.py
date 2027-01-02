@@ -15,6 +15,7 @@ Key optimizations for low-end CPUs (2–4 cores, 4–8 GB RAM, no GPU):
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import os
 import queue
@@ -41,6 +42,11 @@ from .models import (
     RawDetection,
     ReviewStatus,
     SubtitleSegment,
+)
+from .native_bridge import (
+    NativeEventStream,
+    clamp_ram_budget_mb,
+    is_native_available,
 )
 from .ocr_engine import RapidOCREngine
 from .postprocess import (
@@ -826,10 +832,12 @@ def _run_pass2_server_verify(
     if acc == "fast":
         return
     if conf_threshold is None:
-        conf_threshold = 0.95 if acc == "accurate" else 0.85
+        conf_threshold = 0.94 if acc == "accurate" else 0.84
     short_len = 3 if acc == "accurate" else 2
-    short_thr = 0.98 if acc == "accurate" else 0.92
+    short_thr = 0.96 if acc == "accurate" else 0.88
+    server_thr = 0.86 if acc == "accurate" else 0.78
 
+    has_fast_rec = callable(getattr(ocr_engine, "recognize", None))
     has_fb_attr = hasattr(ocr_engine, "verify_with_server")
     has_fb = getattr(ocr_engine, "has_server_fallback", None)
     use_server = bool(has_fb_attr and (not callable(has_fb) or has_fb()))
@@ -844,7 +852,7 @@ def _run_pass2_server_verify(
         needs_verify = (
             seg.confidence < conf_threshold
             or (len(stripped) <= short_len and seg.confidence < short_thr)
-            or (seg.ocr_count <= 2 and seg.duration_ms <= 1200 and seg.confidence < 0.90)
+            or (seg.ocr_count <= 2 and seg.duration_ms <= 1200 and seg.confidence < 0.86)
         )
         if needs_verify:
             targets.append(i)
@@ -854,21 +862,55 @@ def _run_pass2_server_verify(
     t0 = time.monotonic()
     calls = 0
     cap: cv2.VideoCapture | None = None
+    cap_fps = 30.0
+    cap_pos = -1
     if video_path is not None:
         c = cv2.VideoCapture(str(video_path))
         if c.isOpened():
             cap = c
+            raw_fps = float(c.get(cv2.CAP_PROP_FPS) or 0.0)
+            if 1.0 <= raw_fps <= 240.0:
+                cap_fps = raw_fps
         else:
             c.release()
 
-    def _run_ocr(img_bgr: np.ndarray):
+    def _run_fast_ocr(img_bgr: np.ndarray):
         nonlocal calls
         calls += 1
+        if has_fast_rec:
+            try:
+                return ocr_engine.recognize(img_bgr, allow_fallback=False)
+            except TypeError:
+                return ocr_engine.recognize(img_bgr)
         if use_server:
-            res = ocr_engine.verify_with_server(img_bgr)
+            return ocr_engine.verify_with_server(img_bgr)
+        return None
+
+    def _run_server_ocr(img_bgr: np.ndarray):
+        nonlocal calls
+        calls += 1
+        return ocr_engine.verify_with_server(img_bgr)
+
+    def _read_frame_at_ms(ts_ms: int) -> np.ndarray | None:
+        nonlocal cap_pos
+        if cap is None:
+            return None
+        target_f = max(0, int(round((ts_ms / 1000.0) * cap_fps)))
+        if cap_pos >= 0 and cap_pos <= target_f <= cap_pos + 120:
+            while cap_pos < target_f:
+                if not cap.grab():
+                    cap_pos = -1
+                    break
+                cap_pos += 1
         else:
-            res = ocr_engine.recognize(img_bgr, allow_fallback=False)
-        return res
+            cap.set(cv2.CAP_PROP_POS_FRAMES, target_f)
+            cap_pos = target_f
+        ok, frame = cap.read()
+        if ok and frame is not None:
+            cap_pos = target_f + 1
+            return frame
+        cap_pos = -1
+        return None
 
     drop_indices: set[int] = set()
     total_targets = len(targets)
@@ -885,6 +927,16 @@ def _run_pass2_server_verify(
                 progress_cb(stats)
 
             all_candidates: list[tuple[str, float]] = []
+            best_prep: np.ndarray | None = None
+            best_prep_sharp = -1.0
+
+            def _track_best_prep(img_bgr: np.ndarray) -> None:
+                nonlocal best_prep, best_prep_sharp
+                sh = compute_sharpness(img_bgr)
+                if best_prep is None or sh > best_prep_sharp:
+                    best_prep = img_bgr
+                    best_prep_sharp = sh
+
             # 1) Cached frame from Pass 1 if available.
             candidate_ts = [
                 ts for ts in low_conf_rois if seg.start_ms - 600 <= ts <= seg.end_ms + 600
@@ -899,21 +951,22 @@ def _run_pass2_server_verify(
                         else cached
                     )
                     if prep is not None:
-                        res = _run_ocr(prep)
+                        _track_best_prep(prep)
+                        res = _run_fast_ocr(prep)
                         if res is not None and res.text and not is_hallucinated_non_cjk(res.text):
                             all_candidates.append((clean_subtitle_text(res.text), res.confidence))
 
-            # 2) Multi-frame interior sampling from video when available (defeats 1-frame leg leaks & glitches).
+            # 2) Multi-frame interior sampling with fast mobile OCR first (defeats leg leaks & glitches).
             video_readings: list[tuple[str, float]] = []
             empty_video_frames = 0
             video_sample_times: list[int] = []
             if cap is not None:
                 dur = max(0, seg.end_ms - seg.start_ms)
-                if dur >= 120:
+                if dur >= 200:
                     raw_times = [
-                        seg.start_ms + int(round(dur * 0.20)),
+                        seg.start_ms + int(round(dur * 0.25)),
                         seg.start_ms + int(round(dur * 0.50)),
-                        seg.start_ms + int(round(dur * 0.80)),
+                        seg.start_ms + int(round(dur * 0.75)),
                     ]
                 else:
                     raw_times = [seg.start_ms + dur // 2]
@@ -921,9 +974,8 @@ def _run_pass2_server_verify(
                 for ts_ms in video_sample_times:
                     if stop_event is not None and stop_event.is_set():
                         break
-                    cap.set(cv2.CAP_PROP_POS_MSEC, ts_ms)
-                    ok, frame = cap.read()
-                    if not ok or frame is None:
+                    frame = _read_frame_at_ms(ts_ms)
+                    if frame is None:
                         continue
                     roi_raw = crop_roi(frame, config.roi)
                     prep_v = preprocess_for_ocr(
@@ -932,7 +984,8 @@ def _run_pass2_server_verify(
                         enhance_contrast=config.enhance_contrast,
                         binarize=config.binarize,
                     )
-                    res_v = _run_ocr(prep_v)
+                    _track_best_prep(prep_v)
+                    res_v = _run_fast_ocr(prep_v)
                     if res_v is not None and res_v.text and not is_hallucinated_non_cjk(res_v.text):
                         cleaned_v = clean_subtitle_text(res_v.text)
                         if cleaned_v:
@@ -967,6 +1020,31 @@ def _run_pass2_server_verify(
                         continue
 
             winner = _select_multiframe_consensus(all_candidates)
+            # 3) Targeted heavy PP-OCRv5_server_rec escalation (at most 1x on sharpest crop)
+            #    ONLY when fast mobile multi-frame consensus failed to agree or stayed low.
+            agree_count = 0
+            if winner is not None:
+                win_key = _compare_key(winner[0])
+                agree_count = sum(1 for txt, _ in all_candidates if _compare_key(txt) == win_key)
+            unanimous_mobile = (
+                winner is not None
+                and agree_count >= 2
+                and winner[1] >= (0.85 if acc == "accurate" else 0.72)
+            )
+            if (
+                has_fast_rec
+                and use_server
+                and best_prep is not None
+                and not unanimous_mobile
+                and (winner is None or winner[1] < server_thr)
+            ):
+                srv_res = _run_server_ocr(best_prep)
+                if srv_res is not None and srv_res.text and not is_hallucinated_non_cjk(srv_res.text):
+                    srv_txt = clean_subtitle_text(srv_res.text)
+                    if srv_txt:
+                        all_candidates.append((srv_txt, srv_res.confidence))
+                        winner = _select_multiframe_consensus(all_candidates)
+
             if winner is not None:
                 win_text, win_conf = winner
                 if win_conf >= max(0.35, seg.confidence - 0.15):
@@ -1023,20 +1101,69 @@ def _refine_segment_boundaries(
     step_ms = int(round(1000.0 / max(0.25, config.sample_fps)))
     fps = max(1.0, info.fps)
     has_frame_count = info.frame_count > 0
+    cap_pos = -1
+    mask_cache: dict[int, tuple[np.ndarray, int]] = {}
 
     def _ms_to_frame(ms: int) -> int:
         f = max(0, int(round((ms / 1000.0) * fps)))
         return min(info.frame_count - 1, f) if has_frame_count else f
 
-    def _read_mask(f_idx: int) -> np.ndarray | None:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+    def _read_mask_and_ts(f_idx: int) -> tuple[np.ndarray | None, int]:
+        nonlocal cap_pos
+        cached = mask_cache.get(f_idx)
+        if cached is not None:
+            return cached
+        if cap_pos >= 0 and cap_pos <= f_idx <= cap_pos + 120:
+            while cap_pos < f_idx:
+                if not cap.grab():
+                    cap_pos = -1
+                    break
+                cap_pos += 1
+        else:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+            cap_pos = f_idx
         ok, frame = cap.read()
         if not ok or frame is None:
-            return None
-        return build_subtitle_mask(crop_roi(frame, config.roi))
+            cap_pos = -1
+            return None, int(round((f_idx / fps) * 1000.0))
+        cap_pos = f_idx + 1
+        ts = _safe_frame_timestamp_ms(cap, f_idx, fps)
+        sig = build_subtitle_mask(crop_roi(frame, config.roi))
+        if len(mask_cache) >= 16:
+            mask_cache.pop(next(iter(mask_cache)))
+        mask_cache[f_idx] = (sig, ts)
+        return sig, ts
+
+    def _scan_transition_forward(
+        f_lo: int,
+        f_hi: int,
+        m_lo: np.ndarray,
+        fallback_ms: int,
+    ) -> tuple[bool, int]:
+        """Strictly monotonic forward transition scan (zero backward keyframe seeks!)."""
+        if f_hi <= f_lo + 1:
+            return False, fallback_ms
+        # For normal 1..5fps windows (<=45 frames), scan sequentially at stride=1 (or 2 if wide)
+        # without ever decoding f_hi first (avoiding backward GOP seeks).
+        span = f_hi - f_lo
+        step = 1 if span <= 24 else 2
+        f = f_lo + step
+        while f <= f_hi:
+            sig, ts = _read_mask_and_ts(f)
+            if sig is None:
+                break
+            if measure_mask_change(m_lo, sig) >= 25.0:
+                if step == 2 and f - 1 > f_lo:
+                    # Wait: step == 2 only happens on >24 frame windows; check exact frame via 1 step
+                    # only if needed, otherwise ±1 frame (33ms) is already within tolerance.
+                    pass
+                return True, ts
+            f += step
+        return False, fallback_ms
 
     try:
         prev_end_ms = 0
+        snapped_starts: set[int] = set()
         total_segs = len(segments)
         for idx, seg in enumerate(segments):
             if stop_event is not None and stop_event.is_set():
@@ -1047,39 +1174,55 @@ def _refine_segment_boundaries(
                 stats.stage_total = total_segs
                 progress_cb(stats)
             next_start_ms = segments[idx + 1].start_ms if idx + 1 < len(segments) else None
-            # 1. Start boundary: search backward [max(prev_end, start - step), start] for appearance.
-            f_hi = _ms_to_frame(seg.start_ms)
-            f_lo = _ms_to_frame(max(prev_end_ms, seg.start_ms - step_ms))
-            if f_hi > f_lo + 1:
-                m_lo = _read_mask(f_lo)
-                m_hi = _read_mask(f_hi)
-                if m_lo is not None and m_hi is not None and measure_mask_change(m_lo, m_hi) >= 20.0:
-                    new_start = _refine_transition_ms(
-                        cap, f_lo, f_hi, m_lo, m_hi, config.roi, fps, seg.start_ms, max_steps=max_steps
-                    )
-                    seg.start_ms = max(prev_end_ms, min(seg.end_ms - 50, new_start))
+            # 1. Start boundary: search strictly forward in [max(prev_end, start - step), start].
+            if idx not in snapped_starts:
+                f_hi = _ms_to_frame(seg.start_ms)
+                f_lo = _ms_to_frame(max(prev_end_ms, seg.start_ms - step_ms))
+                if f_hi > f_lo + 1:
+                    m_lo, _ = _read_mask_and_ts(f_lo)
+                    if m_lo is not None:
+                        hit, new_start = _scan_transition_forward(f_lo, f_hi, m_lo, seg.start_ms)
+                        if hit:
+                            seg.start_ms = max(prev_end_ms, min(seg.end_ms - 50, new_start))
 
-            # 2. End boundary: search FORWARD [end, min(next_start, end + step)] for disappearance!
-            # Searching backward collapsed short subtitles down to 70-130ms (Fix B).
-            end_cap_ms = (
-                min(next_start_ms, seg.end_ms + step_ms)
-                if next_start_ms is not None
-                else seg.end_ms + step_ms
-            )
-            if info.duration_ms > 0:
-                end_cap_ms = min(end_cap_ms, info.duration_ms)
-            f_end_lo = _ms_to_frame(seg.end_ms)
-            f_end_hi = _ms_to_frame(max(seg.end_ms, end_cap_ms))
-            if f_end_hi > f_end_lo + 1:
-                m_lo = _read_mask(f_end_lo)
-                m_hi = _read_mask(f_end_hi)
-                if m_lo is not None and m_hi is not None and measure_mask_change(m_lo, m_hi) >= 20.0:
-                    new_end = _refine_transition_ms(
-                        cap, f_end_lo, f_end_hi, m_lo, m_hi, config.roi, fps, seg.end_ms, max_steps=max_steps
-                    )
-                    if next_start_ms is not None:
-                        new_end = min(next_start_ms, new_end)
-                    seg.end_ms = max(seg.start_ms + 50, new_end)
+            # 2. End boundary: check [end - step, end] first when `end_ms` already marks a
+            #    blank/next-sub transition, falling back forward [end, end + step] if still active.
+            old_end_ms = seg.end_ms
+            direct_switch = next_start_ms is not None and abs(next_start_ms - old_end_ms) <= 2
+            end_refined = False
+
+            back_lo_ms = max(seg.start_ms + 50, old_end_ms - step_ms)
+            f_back_lo = _ms_to_frame(back_lo_ms)
+            f_back_hi = _ms_to_frame(old_end_ms)
+            if f_back_hi > f_back_lo + 1:
+                m_lo, _ = _read_mask_and_ts(f_back_lo)
+                if m_lo is not None:
+                    hit, new_end = _scan_transition_forward(f_back_lo, f_back_hi, m_lo, old_end_ms)
+                    if hit:
+                        seg.end_ms = max(seg.start_ms + 50, new_end)
+                        if direct_switch and idx + 1 < total_segs and seg.end_ms < segments[idx + 1].end_ms - 50:
+                            segments[idx + 1].start_ms = seg.end_ms
+                            snapped_starts.add(idx + 1)
+                        end_refined = True
+
+            if not end_refined and not direct_switch:
+                end_cap_ms = (
+                    min(next_start_ms, old_end_ms + step_ms)
+                    if next_start_ms is not None
+                    else old_end_ms + step_ms
+                )
+                if info.duration_ms > 0:
+                    end_cap_ms = min(end_cap_ms, info.duration_ms)
+                f_end_lo = _ms_to_frame(old_end_ms)
+                f_end_hi = _ms_to_frame(max(old_end_ms, end_cap_ms))
+                if f_end_hi > f_end_lo + 1:
+                    m_lo, _ = _read_mask_and_ts(f_end_lo)
+                    if m_lo is not None:
+                        hit, new_end = _scan_transition_forward(f_end_lo, f_end_hi, m_lo, old_end_ms)
+                        if hit:
+                            if next_start_ms is not None:
+                                new_end = min(next_start_ms, new_end)
+                            seg.end_ms = max(seg.start_ms + 50, new_end)
             prev_end_ms = seg.end_ms
     finally:
         cap.release()
@@ -1153,11 +1296,36 @@ def extract_subtitles(
     )
 
     thumb_dir = _make_thumb_dir(path_str) if config.save_thumbnails else None
+    ram_budget_mb = clamp_ram_budget_mb(getattr(config, "max_ram_mb", 2048))
     stats = ExtractionStats(
         total_duration_ms=total_span_ms,
         workers_used=workers,
         chunk_count=len(chunks),
+        ram_limit_mb=ram_budget_mb,
+        native_core=bool(ffmpeg_bin is not None and is_native_available()),
     )
+
+    if ffmpeg_bin is not None and is_native_available():
+        return _extract_subtitles_native(
+            path_str=path_str,
+            info=info,
+            config=config,
+            ocr_engine=ocr_engine,
+            ffmpeg_bin=ffmpeg_bin,
+            chunks=chunks,
+            workers=workers,
+            sample_fps=sample_fps,
+            mask_diff_thr=mask_diff_thr,
+            refine_max_steps=refine_max_steps,
+            thumb_dir=thumb_dir,
+            stats=stats,
+            ram_budget_mb=ram_budget_mb,
+            progress_cb=progress_cb,
+            stop_event=stop_event,
+            pause_event=pause_event,
+            checkpoint_path=checkpoint_path,
+            checkpoint_interval_sec=checkpoint_interval_sec,
+        )
 
     if config.optimize_mode and len(chunks) > 1:
         return _extract_subtitles_chunked(
@@ -1857,6 +2025,306 @@ def _extract_subtitles_chunked(
         stop_event=stop_event,
         progress_cb=progress_cb,
     )
+    stats.stage = ""
+    stats.segments_found = len(segments)
+    stats.flagged_count = sum(1 for s in segments if s.needs_review)
+    stats.elapsed_sec = time.monotonic() - t0
+    stats.decode_sec = max(0.0, stats.elapsed_sec - stats.refine_sec)
+    if checkpoint_path is not None:
+        save_session(checkpoint_path, video_path=path_str, config=config, segments=segments)
+    if progress_cb is not None:
+        progress_cb(stats)
+    return segments, stats
+
+
+def _extract_subtitles_native(
+    *,
+    path_str: str,
+    info: VideoInfo,
+    config: ExtractionConfig,
+    ocr_engine: RapidOCREngine,
+    ffmpeg_bin: str,
+    chunks: list[tuple[int, int]],
+    workers: int,
+    sample_fps: float,
+    mask_diff_thr: float,
+    refine_max_steps: int,
+    thumb_dir: Path | None,
+    stats: ExtractionStats,
+    ram_budget_mb: int,
+    progress_cb: ProgressCallback | None,
+    stop_event: threading.Event | None,
+    pause_event: threading.Event | None,
+    checkpoint_path: str | Path | None,
+    checkpoint_interval_sec: float,
+) -> tuple[list[SubtitleSegment], ExtractionStats]:
+    """Native C++ multi-chunk FFmpeg decoder + mask scanner feeding Python OCR."""
+    x1, y1, x2, y2 = config.roi.to_pixels(info.width, info.height)
+    crop_w = min(info.width, max(16, x2 - x1))
+    crop_h = min(info.height, max(16, y2 - y1))
+    crop_x = max(0, min(x1, info.width - crop_w))
+    crop_y = max(0, min(y1, info.height - crop_h))
+    out_h = (
+        config.target_roi_height
+        if config.target_roi_height > 0 and crop_h > config.target_roi_height
+        else crop_h
+    )
+    out_w = max(16, int(round(crop_w * (out_h / float(crop_h)))))
+    out_w += out_w % 2
+    out_h += out_h % 2
+
+    hw_flags, hw_name = _hwaccel_args() if config.enhance_decoding else ([], "CPU")
+    decode_label = hw_name if config.enhance_decoding else "CPU"
+    ocr_label = getattr(ocr_engine, "active_provider_label", "CPU")
+    stats.accel_label = f"{decode_label} + {ocr_label}" if (decode_label != "CPU" or ocr_label != "CPU") else "CPU"
+
+    detections: list[RawDetection] = []
+    det_lock = threading.Lock()
+    stats_lock = threading.Lock()
+    low_conf_rois: dict[int, bytes] = {}
+    low_conf_bytes = 0
+    max_low_conf_bytes = min(
+        64 * 1024 * 1024,
+        max(8 * 1024 * 1024, (ram_budget_mb // 32) * 1024 * 1024),
+    )
+    worker_error: list[BaseException] = []
+    t0 = time.monotonic()
+
+    using_gpu_ocr = bool(
+        config.enhance_decoding
+        and isinstance(ocr_engine, RapidOCREngine)
+        and (ocr_engine.use_gpu_det or ocr_engine.use_gpu_rec)
+    )
+    ocr_workers: list[Any] = [ocr_engine]
+    if (
+        config.optimize_mode
+        and len(chunks) > 1
+        and not using_gpu_ocr
+        and isinstance(ocr_engine, RapidOCREngine)
+        and (os.cpu_count() or 2) >= 2
+        and ram_budget_mb >= 1024
+    ):
+        ocr_workers = [
+            RapidOCREngine(
+                script_mode=config.script_mode,
+                custom_rec_model_path=config.custom_rec_model_path,
+                custom_rec_keys_path=config.custom_rec_keys_path,
+                enhance_decoding=False,
+                use_gpu_det=False,
+                use_gpu_rec=False,
+                intra_op_num_threads=1,
+                text_score=ocr_engine.text_score,
+            )
+            for _ in range(2)
+        ]
+
+    with NativeEventStream(
+        ffmpeg_bin=ffmpeg_bin,
+        video_path=path_str,
+        chunks=chunks,
+        crop_x=crop_x,
+        crop_y=crop_y,
+        crop_w=crop_w,
+        crop_h=crop_h,
+        out_w=out_w,
+        out_h=out_h,
+        sample_fps=sample_fps,
+        mask_diff_thr=mask_diff_thr,
+        ram_budget_mb=ram_budget_mb,
+        use_hwaccel=bool(config.enhance_decoding),
+        hw_flags=hw_flags,
+        hw_name=hw_name,
+    ) as stream:
+
+        def _make_consumer(worker_eng: Any) -> Callable[[], None]:
+            def _run() -> None:
+                nonlocal low_conf_bytes
+                try:
+                    while True:
+                        if stop_event is not None and stop_event.is_set():
+                            stream.request_stop()
+                            break
+                        if pause_event is not None and pause_event.is_set():
+                            stream.set_paused(True)
+                            time.sleep(0.08)
+                            continue
+                        stream.set_paused(False)
+                        status, payload = stream.next_event(timeout_ms=100)
+                        if status == "timeout":
+                            continue
+                        if status != "event" or payload is None:
+                            break
+                        _chunk_idx, ev_s, ev_e, roi_img = payload
+                        if roi_img is None:
+                            with det_lock:
+                                detections.append(RawDetection(timestamp_ms=ev_s, text="", confidence=0.0))
+                            continue
+
+                        prep = preprocess_for_ocr(
+                            roi_img,
+                            target_height=config.target_roi_height,
+                            enhance_contrast=config.enhance_contrast,
+                            binarize=config.binarize,
+                        )
+                        t_ocr = time.monotonic()
+                        res = _run_pass1_ocr(worker_eng, prep)
+                        ocr_dt = time.monotonic() - t_ocr
+
+                        cache_thr = 0.98 if config.accuracy_mode == "accurate" else 0.92
+                        if (
+                            res.text
+                            and config.accuracy_mode != "fast"
+                            and res.confidence < cache_thr
+                            and len(low_conf_rois) < _MAX_LOW_CONF_CACHE
+                            and low_conf_bytes < max_low_conf_bytes
+                        ):
+                            jpg = _encode_jpeg_bytes(prep)
+                            if jpg is not None:
+                                with det_lock:
+                                    if low_conf_bytes + len(jpg) <= max_low_conf_bytes:
+                                        low_conf_rois[ev_s] = jpg
+                                        low_conf_bytes += len(jpg)
+
+                        live_ocr_label = getattr(worker_eng, "active_provider_label", "CPU")
+                        with stats_lock:
+                            stats.ocr_sec += ocr_dt
+                            stats.ocr_calls += 1
+                            stats.accel_label = (
+                                f"{decode_label} + {live_ocr_label}"
+                                if decode_label != "CPU" or live_ocr_label != "CPU"
+                                else "CPU"
+                            )
+
+                        if res.text and not is_hallucinated_non_cjk(res.text):
+                            thumb_path = (
+                                _save_thumbnail(roi_img, thumb_dir, ev_s)
+                                if thumb_dir is not None
+                                else None
+                            )
+                            with det_lock:
+                                detections.append(
+                                    RawDetection(
+                                        timestamp_ms=ev_s,
+                                        text=res.text,
+                                        confidence=res.confidence,
+                                        thumbnail_path=thumb_path,
+                                        end_timestamp_ms=ev_e,
+                                    )
+                                )
+                        else:
+                            with det_lock:
+                                detections.append(RawDetection(timestamp_ms=ev_s, text="", confidence=0.0))
+                except BaseException as exc:
+                    worker_error.append(exc)
+                    stream.request_stop()
+
+            return _run
+
+        threads = [
+            threading.Thread(target=_make_consumer(eng), daemon=True)
+            for eng in ocr_workers
+        ]
+        for th in threads:
+            th.start()
+
+        last_checkpoint_time = time.monotonic()
+        while any(th.is_alive() for th in threads):
+            if stop_event is not None and stop_event.is_set():
+                stream.request_stop()
+            stream.set_paused(bool(pause_event is not None and pause_event.is_set()))
+            prog = stream.get_progress()
+            now = time.monotonic()
+            if prog is not None:
+                with stats_lock:
+                    stats.current_ms = prog.current_ms
+                    stats.sampled_frames = prog.sampled_frames
+                    stats.skipped_unchanged = prog.skipped_unchanged
+                    stats.queue_depth = prog.queue_depth
+                    stats.ram_used_mb = prog.process_rss_mb
+                    stats.ram_limit_mb = prog.budget_mb
+                    stats.elapsed_sec = now - t0
+                if progress_cb is not None:
+                    progress_cb(stats)
+
+            if (
+                checkpoint_path is not None
+                and checkpoint_interval_sec > 0
+                and (now - last_checkpoint_time >= checkpoint_interval_sec)
+            ):
+                last_checkpoint_time = now
+                with det_lock:
+                    snap = sorted(detections, key=lambda d: (d.timestamp_ms, 0 if d.text else 1))
+                partial_segments = merge_detections(
+                    snap,
+                    config,
+                    last_frame_ms=chunks[0][0] + stats.current_ms,
+                )
+                save_session(
+                    checkpoint_path,
+                    video_path=path_str,
+                    config=config,
+                    segments=partial_segments,
+                )
+            time.sleep(0.12)
+
+        for th in threads:
+            th.join(timeout=300)
+
+        prog = stream.get_progress()
+        if prog is not None:
+            stats.current_ms = prog.current_ms
+            stats.sampled_frames = prog.sampled_frames
+            stats.skipped_unchanged = prog.skipped_unchanged
+            stats.queue_depth = 0
+            stats.ram_used_mb = prog.process_rss_mb
+            stats.ram_limit_mb = prog.budget_mb
+
+    if worker_error:
+        raise worker_error[0]
+
+    with det_lock:
+        detections.sort(key=lambda d: (d.timestamp_ms, 0 if d.text else 1))
+
+    if len(chunks) > 1:
+        overlap_windows = [
+            (chunks[i + 1][0] - 250, chunks[i][1] + 250)
+            for i in range(len(chunks) - 1)
+        ]
+        detections = _dedupe_overlap_detections(detections, overlap_windows=overlap_windows)
+
+    segments = merge_detections(
+        detections,
+        config,
+        last_frame_ms=chunks[-1][1] if chunks else None,
+    )
+    _run_pass2_server_verify(
+        segments,
+        low_conf_rois,
+        ocr_engine,
+        config,
+        stats,
+        stop_event=stop_event,
+        video_path=path_str,
+        progress_cb=progress_cb,
+    )
+    had_cache = len(low_conf_rois) > 100
+    low_conf_rois.clear()
+    if had_cache:
+        gc.collect()
+
+    frame_step = max(1, int(round(info.fps / sample_fps)))
+    if config.refine_timestamps and frame_step > 1 and config.accuracy_mode != "fast":
+        _refine_segment_boundaries(
+            path_str,
+            segments,
+            info,
+            config,
+            stats,
+            max_steps=refine_max_steps,
+            stop_event=stop_event,
+            progress_cb=progress_cb,
+        )
+
     stats.stage = ""
     stats.segments_found = len(segments)
     stats.flagged_count = sum(1 for s in segments if s.needs_review)

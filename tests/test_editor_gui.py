@@ -435,3 +435,98 @@ def test_premiere_scrub_number_control_and_spinbox_chevrons() -> None:
         assert ed._spin_font_size.value() == 48
     finally:
         win.close()
+
+
+def test_editor_omits_untranslated_subtitles_until_translated() -> None:
+    app = _get_app()
+    win = HardSubApp()
+    win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    try:
+        win._video_path = "demo_clip.mp4"
+        win._segments = [
+            SubtitleSegment(1, 0, 1500, "你好", 0.95, ReviewStatus.APPROVED, translated_text=""),
+            SubtitleSegment(2, 1600, 3000, "走吧", 0.95, ReviewStatus.APPROVED, translated_text="   "),
+        ]
+        win._switch_tab("editor")
+        app.processEvents()
+
+        ed = win._editor_tab
+        assert ed._project.subtitles == []
+        assert not any(c.track == "T1" for c in ed._project.clips)
+        labels = [ed._asset_list.item(i).text() for i in range(ed._asset_list.count())]
+        assert not any("Translated Subtitles" in lbl for lbl in labels)
+
+        # After user translates in Stage 3 and switches back to Stage 4, T1 + asset appear cleanly
+        win._segments[0].translated_text = "Xin chào"
+        win._switch_tab("review")
+        win._switch_tab("editor")
+        app.processEvents()
+        assert len(ed._project.subtitles) == 1
+        assert any(c.track == "T1" for c in ed._project.clips)
+        labels = [ed._asset_list.item(i).text() for i in range(ed._asset_list.count())]
+        assert any("Translated Subtitles" in lbl for lbl in labels)
+    finally:
+        win.close()
+
+
+def test_editor_delete_project_panel_source_with_undo(tmp_path) -> None:
+    app = _get_app()
+    win = HardSubApp()
+    win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    try:
+        vid = tmp_path / "clip.mp4"
+        aud = tmp_path / "bgm.mp3"
+        vid.write_bytes(b"v")
+        aud.write_bytes(b"a")
+
+        win._video_path = str(vid)
+        win._segments = [
+            SubtitleSegment(1, 0, 1500, "你好", 0.95, ReviewStatus.APPROVED, translated_text="Xin chào")
+        ]
+        win._switch_tab("editor")
+        app.processEvents()
+
+        ed = win._editor_tab
+        ed.import_media_files([str(aud)], auto_place=True, replace_existing=False)
+        assert len(ed._project.audio_assets) == 1
+        assert len(ed._project.subtitles) == 1
+        assert len(ed._project.video_assets) == 1
+
+        # Delete audio source -> removed from Project Panel and A2 timeline, restorable via Ctrl+Z
+        aud_item = next(
+            ed._asset_list.item(i)
+            for i in range(ed._asset_list.count())
+            if "[AUD]" in ed._asset_list.item(i).text()
+        )
+        ed._delete_project_source(aud_item.data(Qt.ItemDataRole.UserRole))
+        assert ed._project.audio_assets == []
+        assert not any(c.track == "A2" for c in ed._project.clips)
+
+        assert ed.undo() is True
+        assert len(ed._project.audio_assets) == 1
+        assert any(c.track == "A2" for c in ed._project.clips)
+
+        # Delete Translated Subtitles source -> clears T1 + subtitles, restorable via Ctrl+Z
+        srt_item = next(
+            ed._asset_list.item(i)
+            for i in range(ed._asset_list.count())
+            if "[SRT]" in ed._asset_list.item(i).text()
+        )
+        ed._delete_project_source(srt_item.data(Qt.ItemDataRole.UserRole))
+        assert ed._project.subtitles == []
+        assert not any(c.track == "T1" for c in ed._project.clips)
+        assert ed.undo() is True
+        assert len(ed._project.subtitles) == 1
+
+        # Delete primary video source -> clears video_path, V1, A1
+        vid_item = next(
+            ed._asset_list.item(i)
+            for i in range(ed._asset_list.count())
+            if "[VID]" in ed._asset_list.item(i).text()
+        )
+        ed._delete_project_source(vid_item.data(Qt.ItemDataRole.UserRole))
+        assert ed._project.video_path == ""
+        assert ed._project.video_assets == []
+        assert not any(c.track in ("V1", "A1") for c in ed._project.clips)
+    finally:
+        win.close()

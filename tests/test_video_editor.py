@@ -189,3 +189,35 @@ def test_render_masks_on_frame_blurs_only_active_region() -> None:
     assert not np.array_equal(blurred, frame)
     assert int(blurred[65, 45, 0]) > 0  # black center blurred toward white neighbors
     assert int(blurred[10, 10, 0]) == 0  # outside region untouched
+
+
+def test_audio_preview_build_and_mci_load(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    from hardsub_extractor.pipeline import find_ffmpeg
+    from hardsub_extractor.video_editor import AudioPreviewPlayer, build_audio_preview_wav
+
+    exe = find_ffmpeg()
+    if not exe:
+        return
+    tone = tmp_path / "tone.wav"
+    subprocess.run(
+        [exe, "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", str(tone)],
+        capture_output=True,
+        check=True,
+    )
+    proj = VideoEditorProject(
+        video_path="",
+        clips=[TimelineClip(track="A1", source_path=str(tone), start_ms=0, duration_ms=1000)],
+    )
+    out = build_audio_preview_wav(proj, cache_dir=tmp_path)
+    assert out is not None and out.exists() and out.suffix == ".wav"
+
+    player = AudioPreviewPlayer()
+    try:
+        player.load(out)
+        if sys.platform == "win32":
+            assert player._loaded_path == str(out.resolve())
+    finally:
+        player.close()

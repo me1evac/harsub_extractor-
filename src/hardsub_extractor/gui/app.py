@@ -78,6 +78,7 @@ from ..models import (
     SubtitleSegment,
     TranslationProvider,
 )
+from ..native_bridge import clamp_ram_budget_mb, get_memory_stats
 from ..ocr_engine import (
     EnhanceDiagnostics,
     RapidOCREngine,
@@ -1111,6 +1112,10 @@ class HardSubApp(QMainWindow):
         self._accuracy_mode = "balanced"
         self._script_mode = ScriptMode.AUTO
         self._editor_max_undo = 20
+        mem_info = get_memory_stats(0)
+        self._total_phys_ram_mb = mem_info.total_phys_mb
+        self._max_ram_cap_mb = mem_info.max_allowed_cap_mb
+        self._max_ram_mb = mem_info.budget_mb
         self._cached_ocr_engine: RapidOCREngine | None = None
         self._cached_ocr_key: tuple | None = None
         self._is_paused = False
@@ -1426,6 +1431,21 @@ class HardSubApp(QMainWindow):
         self._btn_opt_turbo.clicked.connect(lambda: self._set_optimize_profile("turbo"))
         opl_h.addWidget(self._btn_opt_turbo, 1)
         cl.addWidget(self._opt_profile_track)
+
+        ram_row = QHBoxLayout()
+        ram_row.setSpacing(12)
+        self._ram_limit_lbl = QLabel()
+        ram_row.addWidget(self._ram_limit_lbl)
+        ram_row.addStretch(1)
+        self._spin_ram_limit = QSpinBox()
+        self._spin_ram_limit.setRange(512, max(512, self._max_ram_cap_mb))
+        self._spin_ram_limit.setSingleStep(256)
+        self._spin_ram_limit.setSuffix(" MB")
+        self._spin_ram_limit.setFixedWidth(112)
+        self._spin_ram_limit.setValue(self._max_ram_mb)
+        self._spin_ram_limit.valueChanged.connect(self._on_max_ram_changed)
+        ram_row.addWidget(self._spin_ram_limit)
+        cl.addLayout(ram_row)
 
         # ── STAGE 4 EDITOR (visible only when user accesses Stage 4) ──
         self._editor_settings_group = QWidget()
@@ -2416,6 +2436,12 @@ class HardSubApp(QMainWindow):
             self._spin_max_undo.setValue(self._editor_max_undo)
             self._spin_max_undo.blockSignals(False)
             self._editor_tab.set_max_undo(self._editor_max_undo)
+        saved_max_ram = data.get("max_ram_mb")
+        if isinstance(saved_max_ram, (int, float)) and int(saved_max_ram) > 0:
+            self._max_ram_mb = clamp_ram_budget_mb(int(saved_max_ram))
+            self._spin_ram_limit.blockSignals(True)
+            self._spin_ram_limit.setValue(self._max_ram_mb)
+            self._spin_ram_limit.blockSignals(False)
         self._update_optimize_buttons()
         self._update_accuracy_buttons()
         self._update_script_buttons()
@@ -2446,6 +2472,7 @@ class HardSubApp(QMainWindow):
                         "translation_verified_sigs": self._tr_verified_sigs,
                         "translation_available_models": self._tr_available_models,
                         "editor_max_undo": self._editor_max_undo,
+                        "max_ram_mb": self._max_ram_mb,
                     },
                     indent=2,
                 ),
@@ -2457,6 +2484,15 @@ class HardSubApp(QMainWindow):
     def _on_editor_max_undo_changed(self, value: int) -> None:
         self._editor_max_undo = max(5, min(200, int(value)))
         self._editor_tab.set_max_undo(self._editor_max_undo)
+        self._save_local_settings()
+
+    def _on_max_ram_changed(self, value: int) -> None:
+        clamped = clamp_ram_budget_mb(int(value))
+        if clamped != value:
+            self._spin_ram_limit.blockSignals(True)
+            self._spin_ram_limit.setValue(clamped)
+            self._spin_ram_limit.blockSignals(False)
+        self._max_ram_mb = clamped
         self._save_local_settings()
 
     def _set_accuracy_mode(self, mode: str) -> None:
@@ -2729,6 +2765,14 @@ class HardSubApp(QMainWindow):
         self._btn_script_trad.setText(self._t("script_trad"))
         self._update_script_buttons()
         self._sec_editor_lbl.setText(self._t("settings_sec_editor"))
+        self._ram_limit_lbl.setText(self._t("ram_limit_label"))
+        ram_tip = self._t(
+            "ram_limit_hint",
+            max_cap=self._max_ram_cap_mb,
+            total=self._total_phys_ram_mb,
+        )
+        self._ram_limit_lbl.setToolTip(ram_tip)
+        self._spin_ram_limit.setToolTip(ram_tip)
         self._max_undo_lbl.setText(self._t("ed_max_undo_label"))
         self._max_undo_lbl.setToolTip(self._t("ed_max_undo_hint"))
         self._spin_max_undo.setToolTip(self._t("ed_max_undo_hint"))
@@ -2957,6 +3001,7 @@ class HardSubApp(QMainWindow):
             optimize_mode=self._optimize_mode,
             optimize_profile=self._optimize_profile,
             accuracy_mode=self._accuracy_mode,
+            max_ram_mb=self._max_ram_mb,
         )
 
     def _start_extraction(self) -> None:
@@ -3068,6 +3113,11 @@ class HardSubApp(QMainWindow):
         if frac > 0.01 and stats.elapsed_sec > 0.5:
             eta_sec = max(0, int(stats.elapsed_sec * (1.0 - frac) / frac))
             eta_str = f"{eta_sec // 60:02d}:{eta_sec % 60:02d}"
+        ram_tag = (
+            f" · RAM {stats.ram_used_mb}/{stats.ram_limit_mb}MB"
+            if getattr(stats, "ram_used_mb", 0) > 0
+            else ""
+        )
         self._footer_left.setText(
             "•  "
             + self._t(
@@ -3078,7 +3128,7 @@ class HardSubApp(QMainWindow):
                 skip=f"{stats.skip_rate_pct:.0f}",
                 eta=eta_str,
             )
-            + f" · Q:{stats.queue_depth} · {stats.accel_label}"
+            + f" · Q:{stats.queue_depth} · {stats.accel_label}{ram_tag}"
         )
 
     def _finish_run_ui(self) -> None:

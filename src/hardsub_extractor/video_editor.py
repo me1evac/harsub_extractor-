@@ -780,8 +780,24 @@ def generate_proxy_video(
     if not exe:
         return src
 
+    # Prune oldest proxies when cache exceeds 2 GB (protects long 7-10h video workflows).
+    try:
+        cached = [p for p in out_dir.glob("*.mp4") if p.is_file() and not p.name.endswith(".tmp.mp4")]
+        total_sz = sum(p.stat().st_size for p in cached)
+        if total_sz > 2 * 1024 * 1024 * 1024:
+            cached.sort(key=lambda p: p.stat().st_mtime)
+            for old_p in cached:
+                if total_sz <= 1500 * 1024 * 1024:
+                    break
+                sz = old_p.stat().st_size
+                old_p.unlink(missing_ok=True)
+                total_sz -= sz
+    except Exception:
+        pass
+
     tmp_path = out_dir / f"{proxy_path.stem}.tmp.mp4"
     # Keyframe every 15 frames (-g 15) + no B-frames (-bf 0) makes scrubbing 10-20x faster.
+    crf = "28" if src.stat().st_size > 1500 * 1024 * 1024 else "26"
     cmd = [
         exe,
         "-y",
@@ -803,7 +819,7 @@ def generate_proxy_video(
         "-bf",
         "0",
         "-crf",
-        "26",
+        crf,
         "-an",
         str(tmp_path),
     ]
@@ -993,13 +1009,20 @@ def build_audio_preview_wav(
 
     out_dir = (cache_dir or _CACHE_ROOT) / "proxies"
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_wav = out_dir / "editor_audio_preview.wav"
+    (out_dir / "editor_audio_preview.m4a").unlink(missing_ok=True)
 
     fc: list[str] = []
     map_lbl = _append_audio_filtergraph(project, audio_clips, fc, prefix="ap")
     if map_lbl is None:
         return None
 
+    est_dur_ms = max((c.start_ms + c.duration_ms for _i, c in audio_clips), default=60_000)
+    mix_timeout = max(60, min(600, int(est_dur_ms // 5000)))
+    # Use fast WAV for <= 30 min timelines (exact waveaudio MCI seek), and compact CBR MP3
+    # (mpegvideo MCI) for long 30m-10h timelines so disk usage stays ~420 MB instead of 6.35 GB.
+    use_mp3 = est_dur_ms > 30 * 60 * 1000
+    out_audio = out_dir / ("editor_audio_preview.mp3" if use_mp3 else "editor_audio_preview.wav")
+    codec_args = ["-c:a", "libmp3lame", "-b:a", "96k"] if use_mp3 else []
     cmd = [
         exe,
         "-y",
@@ -1011,20 +1034,21 @@ def build_audio_preview_wav(
         ";".join(fc),
         "-map",
         map_lbl,
+        *codec_args,
         "-ar",
-        "44100",
+        "22050",
         "-ac",
         "2",
-        str(out_wav),
+        str(out_audio),
     ]
     proc = subprocess.run(
         cmd,
         capture_output=True,
-        timeout=30,
+        timeout=mix_timeout,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    if proc.returncode == 0 and out_wav.exists() and out_wav.stat().st_size > 0:
-        return out_wav
+    if proc.returncode == 0 and out_audio.exists() and out_audio.stat().st_size > 0:
+        return out_audio
     return None
 
 
@@ -1038,20 +1062,25 @@ class AudioPreviewPlayer:
         if self._winmm is not None:
             self._winmm = getattr(self._winmm, "winmm", None)
 
-    def _mci(self, command: str) -> None:
+    def _mci(self, command: str) -> int:
         if self._winmm is None:
-            return
+            return -1
         try:
-            self._winmm.mciSendStringW(command, None, 0, None)
+            return int(self._winmm.mciSendStringW(command, None, 0, None))
         except Exception:
-            pass
+            return -1
 
     def load(self, wav_path: Path | None) -> None:
         self.close()
         if wav_path is None or not wav_path.exists():
             return
-        self._loaded_path = str(wav_path)
-        self._mci(f'open "{self._loaded_path}" type waveaudio alias {self._alias}')
+        resolved = str(wav_path.resolve())
+        mci_type = "waveaudio" if wav_path.suffix.lower() == ".wav" else "mpegvideo"
+        rc = self._mci(f'open "{resolved}" type {mci_type} alias {self._alias}')
+        if rc != 0:
+            self._loaded_path = ""
+            return
+        self._loaded_path = resolved
         self._mci(f"set {self._alias} time format milliseconds")
 
     def play_from(self, pos_ms: int) -> None:

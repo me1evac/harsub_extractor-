@@ -23,6 +23,9 @@ datas += collect_data_files("onnxruntime")
 
 binaries = []
 binaries += collect_dynamic_libs("onnxruntime")
+native_dll_local = os.path.join(src_dir, "hardsub_extractor", "bin", "hardsub_native.dll")
+if os.path.isfile(native_dll_local):
+    binaries.append((native_dll_local, "hardsub_extractor/bin"))
 
 hiddenimports = [
     "hardsub_extractor",
@@ -35,6 +38,7 @@ hiddenimports = [
     "hardsub_extractor.gui.tts_dialog",
     "hardsub_extractor.i18n",
     "hardsub_extractor.models",
+    "hardsub_extractor.native_bridge",
     "hardsub_extractor.ocr_engine",
     "hardsub_extractor.pipeline",
     "hardsub_extractor.postprocess",

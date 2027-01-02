@@ -317,3 +317,46 @@ def test_core_palette_edge_trim_and_multiframe_consensus():
     assert winner is not None
     assert winner[0] == "什么？"
     assert winner[1] >= 0.90
+
+
+def test_coalesce_merges_touching_low_conf_positional_glitch_only():
+    cfg = ExtractionConfig(confidence_threshold=0.80, min_duration_ms=350)
+    # Touching split from background flash: '福狂!' (0.58) -> '猖狂！' (0.89)
+    raw = [
+        RawDetection(timestamp_ms=359500, text="福狂!", confidence=0.58, end_timestamp_ms=360133),
+        RawDetection(timestamp_ms=360133, text="猖狂！", confidence=0.89, end_timestamp_ms=360933),
+    ]
+    segs = merge_detections(raw, cfg, last_frame_ms=361000)
+    assert len(segs) == 1
+    assert segs[0].text == "猖狂！"
+    assert segs[0].start_ms == 359500
+    assert segs[0].end_ms == 360933
+    assert segs[0].confidence == 0.89
+    assert segs[0].status == ReviewStatus.APPROVED
+
+    # Distinct confident short lines sharing 1 character must NOT merge
+    distinct_raw = [
+        RawDetection(timestamp_ms=1000, text="对啊", confidence=0.91, end_timestamp_ms=1600),
+        RawDetection(timestamp_ms=1600, text="对吧", confidence=0.92, end_timestamp_ms=2200),
+    ]
+    distinct_segs = merge_detections(distinct_raw, cfg, last_frame_ms=2300)
+    assert len(distinct_segs) == 2
+
+    # Flashy background micro-split (100ms + 500ms, both >= 0.80, differing by 1 radical) merges cleanly
+    flash_raw = [
+        RawDetection(timestamp_ms=111433, text="好端端的", confidence=0.92, end_timestamp_ms=111533),
+        RawDetection(timestamp_ms=111533, text="好瑞端的", confidence=0.88, end_timestamp_ms=112033),
+    ]
+    flash_segs = merge_detections(flash_raw, cfg, last_frame_ms=112100)
+    assert len(flash_segs) == 1
+    assert flash_segs[0].text == "好端端的"
+    assert flash_segs[0].start_ms == 111433
+    assert flash_segs[0].end_ms == 112033
+
+    # Distinct normal-length confident lines differing by 1 char must NOT merge
+    normal_raw = [
+        RawDetection(timestamp_ms=1000, text="第一名", confidence=0.95, end_timestamp_ms=2000),
+        RawDetection(timestamp_ms=2000, text="第二名", confidence=0.95, end_timestamp_ms=3000),
+    ]
+    normal_segs = merge_detections(normal_raw, cfg, last_frame_ms=3100)
+    assert len(normal_segs) == 2

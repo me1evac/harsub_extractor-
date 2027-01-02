@@ -184,11 +184,38 @@ class _DraggableAssetList(QListWidget):
     """Project Bin list that drags JSON asset descriptors to the Timeline and accepts OS file drops."""
 
     external_files_dropped = Signal(list)
+    delete_requested = Signal(object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setDragEnabled(True)
         self.setAcceptDrops(True)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._show_context_menu)
+
+    def _show_context_menu(self, pos: Any) -> None:
+        item = self.itemAt(pos)
+        if item is None:
+            return
+        payload = item.data(Qt.ItemDataRole.UserRole)
+        if not payload:
+            return
+        menu = QMenu(self)
+        act_del = menu.addAction("Delete Source")
+        chosen = menu.exec(self.mapToGlobal(pos))
+        if chosen is act_del:
+            self.delete_requested.emit(payload)
+
+    def keyPressEvent(self, event: Any) -> None:  # noqa: N802
+        if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            item = self.currentItem()
+            if item is not None:
+                payload = item.data(Qt.ItemDataRole.UserRole)
+                if payload:
+                    self.delete_requested.emit(payload)
+                    event.accept()
+                    return
+        super().keyPressEvent(event)
 
     def startDrag(self, supportedActions: Qt.DropAction) -> None:  # noqa: N802
         item = self.currentItem()
@@ -1601,6 +1628,7 @@ class VideoEditorTab(QWidget):
         self._asset_list.external_files_dropped.connect(
             lambda paths: self.import_media_files(paths, auto_place=True, replace_existing=False)
         )
+        self._asset_list.delete_requested.connect(self._delete_project_source)
         lay.addWidget(self._asset_list, 1)
         return w
 
@@ -2155,6 +2183,8 @@ class VideoEditorTab(QWidget):
     def _capture_snapshot(self) -> dict[str, Any]:
         return {
             "project": self._project.export_state_dict(),
+            "video_path": self._project.video_path,
+            "subtitles": [s.to_dict() for s in self._project.subtitles],
             "sub_texts": {s.index: s.translated_text for s in self._project.subtitles},
             "selected_mask_id": self._selected_mask_id,
             "selected_audio_clip_id": self._selected_audio_clip_id,
@@ -2190,6 +2220,22 @@ class VideoEditorTab(QWidget):
         proj_state = snap.get("project")
         if isinstance(proj_state, dict):
             self._project.apply_state_dict(proj_state)
+        if "video_path" in snap:
+            new_vp = str(snap.get("video_path") or "")
+            if new_vp != self._project.video_path:
+                self._project.video_path = new_vp
+                self._project.proxy_path = ""
+                if self._cap is not None:
+                    self._cap.release()
+                    self._cap = None
+                    self._cap_path = ""
+                if new_vp:
+                    self._open_video_capture()
+        raw_subs = snap.get("subtitles")
+        if isinstance(raw_subs, list):
+            self._project.subtitles = [
+                SubtitleSegment.from_dict(s) for s in raw_subs if isinstance(s, dict)
+            ]
         sub_texts = snap.get("sub_texts")
         if isinstance(sub_texts, dict):
             for s in self._project.subtitles:
@@ -2379,10 +2425,12 @@ class VideoEditorTab(QWidget):
     ) -> None:
         """Load session video/subtitles when available without wiping standalone editor media."""
         approved = [s for s in segments if s.status == ReviewStatus.APPROVED]
-        if approved:
-            self._project.subtitles = approved
-        elif not self._project.subtitles and not self._project.video_path:
+        translated_approved = [s for s in approved if (s.translated_text or "").strip()]
+        if translated_approved:
+            self._project.subtitles = translated_approved
+        elif not any((s.translated_text or "").strip() for s in self._project.subtitles):
             self._project.subtitles = []
+            self._project.clips = [c for c in self._project.clips if c.track != "T1"]
 
         video_changed = bool(video_path) and (video_path != self._last_session_video_path)
         if video_changed:
@@ -2431,6 +2479,17 @@ class VideoEditorTab(QWidget):
             self._open_video_capture()
             self._start_proxy_build()
             self._rebuild_audio_preview()
+        elif self._project.subtitles and not any(c.track == "T1" for c in self._project.clips):
+            dur_t1 = max(1000, duration_ms or self._project.video_duration_ms)
+            self._project.clips.append(
+                TimelineClip(
+                    track="T1",
+                    label=f"Translated SRT ({len(self._project.subtitles)})",
+                    start_ms=0,
+                    duration_ms=dur_t1,
+                    source_duration_ms=dur_t1,
+                )
+            )
 
         self._refresh_asset_list()
         self._sync_mask_controls()
@@ -2466,7 +2525,7 @@ class VideoEditorTab(QWidget):
             )
             self._asset_list.addItem(it)
 
-        if self._project.subtitles:
+        if self._project.subtitles and any((s.translated_text or "").strip() for s in self._project.subtitles):
             it_s = QListWidgetItem(f"[SRT] Translated Subtitles ({len(self._project.subtitles)} lines)")
             it_s.setData(
                 Qt.ItemDataRole.UserRole,
@@ -2656,6 +2715,80 @@ class VideoEditorTab(QWidget):
             target_track=track,
             drop_ms=drop_ms,
         )
+
+    @staticmethod
+    def _same_source_path(a: str, b: str) -> bool:
+        if not a or not b:
+            return a == b
+        try:
+            return str(Path(a).resolve()).lower() == str(Path(b).resolve()).lower()
+        except Exception:
+            return a.lower() == b.lower()
+
+    def _delete_project_source(self, payload: Any) -> None:
+        if not isinstance(payload, dict):
+            return
+        kind = str(payload.get("kind") or "")
+        src_path = str(payload.get("path") or "")
+        if kind not in ("video", "audio", "subtitles"):
+            return
+
+        self._push_undo_snapshot()
+        if kind == "video":
+            was_primary = bool(src_path) and self._same_source_path(src_path, self._project.video_path)
+            self._project.video_assets = [
+                vp for vp in self._project.video_assets if not self._same_source_path(vp, src_path)
+            ]
+            self._project.clips = [
+                c
+                for c in self._project.clips
+                if not (
+                    c.track in ("V1", "A1")
+                    and (
+                        self._same_source_path(c.source_path, src_path)
+                        or (was_primary and not c.source_path)
+                    )
+                )
+            ]
+            if was_primary:
+                next_vp = self._project.video_assets[0] if self._project.video_assets else ""
+                self._project.video_path = next_vp
+                self._project.proxy_path = ""
+                if self._cap is not None:
+                    self._cap.release()
+                    self._cap = None
+                    self._cap_path = ""
+                if next_vp:
+                    self._open_video_capture()
+                    self._start_proxy_build()
+                else:
+                    self._last_session_video_path = ""
+                    self._proxy_badge.setText("")
+        elif kind == "subtitles":
+            self._project.subtitles = []
+            self._project.clips = [c for c in self._project.clips if c.track != "T1"]
+            if self._active_layer_kind == "text":
+                self._active_layer_kind = None
+                self._apply_layer_tab_rules(auto_switch=False)
+        elif kind == "audio":
+            self._project.audio_assets = [
+                ap for ap in self._project.audio_assets if not self._same_source_path(ap, src_path)
+            ]
+            self._project.clips = [
+                c
+                for c in self._project.clips
+                if not (c.track in ("A1", "A2") and self._same_source_path(c.source_path, src_path))
+            ]
+            if self._selected_audio_clip() is None:
+                self._selected_audio_clip_id = None
+                self._sync_audio_controls()
+
+        self._refresh_asset_list()
+        self._timeline.update()
+        self._lbl_dur.setText(_fmt_timecode(self._project.total_duration_ms(), self._project.video_fps))
+        self._seek_ms(self._playhead_ms)
+        self._rebuild_audio_preview()
+        self._baseline_snap = self._capture_snapshot()
 
     def _on_asset_double_clicked(self, item: QListWidgetItem) -> None:
         payload = item.data(Qt.ItemDataRole.UserRole)
