@@ -6,7 +6,8 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QThread, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -37,6 +39,58 @@ from ..translator import (
     translate_single_segment,
     verify_api_key,
 )
+
+_PROVIDER_SHORT_NAMES: dict[TranslationProvider, str] = {
+    TranslationProvider.GEMINI: "Gemini",
+    TranslationProvider.OPENAI: "ChatGPT",
+    TranslationProvider.DEEPSEEK: "DeepSeek",
+    TranslationProvider.OPENROUTER: "OpenRouter",
+}
+
+
+def _make_lucide_icon(kind: str, color_hex: str, size: int = 16) -> QIcon:
+    """Render a crisp 1.5px stroke Lucide-style vector icon."""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(color_hex), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    s = size / 24.0
+    if kind == "close":
+        painter.drawLine(QPointF(18 * s, 6 * s), QPointF(6 * s, 18 * s))
+        painter.drawLine(QPointF(6 * s, 6 * s), QPointF(18 * s, 18 * s))
+    elif kind == "check":
+        path = QPainterPath()
+        path.moveTo(20 * s, 6 * s)
+        path.lineTo(9 * s, 17 * s)
+        path.lineTo(4 * s, 12 * s)
+        painter.drawPath(path)
+    elif kind == "eye":
+        path = QPainterPath()
+        path.moveTo(2 * s, 12 * s)
+        path.cubicTo(4.8 * s, 6.8 * s, 8.2 * s, 5 * s, 12 * s, 5 * s)
+        path.cubicTo(15.8 * s, 5 * s, 19.2 * s, 6.8 * s, 22 * s, 12 * s)
+        path.cubicTo(19.2 * s, 17.2 * s, 15.8 * s, 19 * s, 12 * s, 19 * s)
+        path.cubicTo(8.2 * s, 19 * s, 4.8 * s, 17.2 * s, 2 * s, 12 * s)
+        painter.drawPath(path)
+        painter.drawEllipse(QRectF(9 * s, 9 * s, 6 * s, 6 * s))
+    elif kind == "eye_off":
+        path = QPainterPath()
+        path.moveTo(2 * s, 12 * s)
+        path.cubicTo(4.8 * s, 6.8 * s, 8.2 * s, 5 * s, 12 * s, 5 * s)
+        path.cubicTo(15.8 * s, 5 * s, 19.2 * s, 6.8 * s, 22 * s, 12 * s)
+        path.cubicTo(19.2 * s, 17.2 * s, 15.8 * s, 19 * s, 12 * s, 19 * s)
+        path.cubicTo(8.2 * s, 19 * s, 4.8 * s, 17.2 * s, 2 * s, 12 * s)
+        painter.drawPath(path)
+        painter.drawLine(QPointF(4 * s, 4 * s), QPointF(20 * s, 20 * s))
+    elif kind == "info":
+        painter.drawEllipse(QRectF(3 * s, 3 * s, 18 * s, 18 * s))
+        painter.drawLine(QPointF(12 * s, 11 * s), QPointF(12 * s, 16 * s))
+        painter.drawPoint(QPointF(12 * s, 8 * s))
+    painter.end()
+    return QIcon(pm)
 
 
 class VerifyApiWorker(QThread):
@@ -160,6 +214,7 @@ class TranslateSettingsDialog(QDialog):
         self._on_toast = on_toast
         self._verify_worker: VerifyApiWorker | None = None
 
+        self.setObjectName("TranslateSettingsDialog")
         self.setModal(True)
         self.setFixedWidth(640)
         self.setWindowTitle(
@@ -169,6 +224,15 @@ class TranslateSettingsDialog(QDialog):
         self._select_provider(self._provider, load_inputs=True)
         self._load_glossary_rows()
         self._update_gate_controls()
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        if obj is getattr(self, "_key_edit", None) and event.type() in (
+            QEvent.Type.FocusIn,
+            QEvent.Type.FocusOut,
+        ):
+            self._key_wrap.setProperty("focused", event.type() == QEvent.Type.FocusIn)
+            self._repolish(self._key_wrap)
+        return super().eventFilter(obj, event)
 
     def _divider(self) -> QFrame:
         d = QFrame()
@@ -182,26 +246,67 @@ class TranslateSettingsDialog(QDialog):
 
     def _build_ui(self) -> None:
         p = self._p
-        save_fg = "#ffffff" if self._is_dark else p["text"]
+        err_fg = p.get("red_fg", "#e5484d")
+        recessed = p["bg"]
+        border_strong = p["elev_hover"] if self._is_dark else p["border"]
         self.setStyleSheet(
-            f"QDialog {{ background-color: {p['card']}; color: {p['text']}; "
-            f"border: 1px solid {p['border']}; border-radius: 0px; }}"
-            f"QWidget#TransparentPane {{ background: transparent; }}"
-            f"QFrame, QFrame#SegTrack {{ border-radius: 0px; }}"
-            f"QPushButton, QPushButton#Danger "
-            f"{{ border-radius: 0px; padding: 6px 14px; text-align: center; }}"
-            f"QPushButton#SegBtn, QPushButton#SegBtnActive "
-            f"{{ border-radius: 0px; padding: 4px 6px; text-align: center; }}"
-            f"QPushButton#GhostBtn "
-            f"{{ border-radius: 0px; padding: 0px; text-align: center; }}"
-            f"QPushButton#Primary {{ background-color: transparent; color: {save_fg}; "
-            f"border: 1px solid {p['border']}; border-radius: 0px; "
-            f"padding: 6px 14px; text-align: center; }}"
-            f"QPushButton#Primary:hover {{ background-color: {p['elev']}; }}"
-            f"QPushButton#Primary:disabled {{ background-color: transparent; "
+            f"QDialog#TranslateSettingsDialog {{ background-color: {p['card']}; color: {p['text']}; "
+            f"border: 1px solid {p['border']}; border-radius: 14px; }}"
+            f"QDialog#TranslateSettingsDialog QStackedWidget, "
+            f"QDialog#TranslateSettingsDialog QWidget#TransparentPane {{ background: transparent; border: none; }}"
+            f"QDialog#TranslateSettingsDialog QFrame#SegTrack {{ background-color: {recessed}; "
+            f"border: 1px solid {p['border']}; border-radius: 10px; }}"
+            f"QDialog#TranslateSettingsDialog QFrame#StatusCard {{ background-color: {recessed}; "
+            f"border: 1px solid {p['border']}; border-radius: 10px; }}"
+            f"QDialog#TranslateSettingsDialog QFrame#KeyInputWrap {{ background-color: {recessed}; "
+            f"border: 1px solid {border_strong}; border-radius: 8px; }}"
+            f"QDialog#TranslateSettingsDialog QFrame#KeyInputWrap[focused=\"true\"] {{ border-color: {p['accent']}; }}"
+            f"QDialog#TranslateSettingsDialog QLabel {{ background: transparent; border: none; }}"
+            f"QDialog#TranslateSettingsDialog QLabel#CardTitle {{ font-size: 16px; font-weight: 500; color: {p['text']}; }}"
+            f"QDialog#TranslateSettingsDialog QLabel#Muted {{ font-size: 13px; font-weight: 400; color: {p['text_2']}; }}"
+            f"QDialog#TranslateSettingsDialog QLabel#FooterNote {{ font-size: 12px; font-weight: 400; color: {p['muted']}; }}"
+            f"QDialog#TranslateSettingsDialog QLabel#FieldLabel {{ font-size: 13px; font-weight: 400; color: {p['text_2']}; }}"
+            f"QDialog#TranslateSettingsDialog QLabel#StatusTitle {{ font-size: 13px; font-weight: 500; color: {p['text']}; }}"
+            f"QDialog#TranslateSettingsDialog QLabel#StatusDetail {{ font-size: 12px; font-weight: 400; color: {p['text_2']}; }}"
+            f"QDialog#TranslateSettingsDialog QLabel#StatusMeta {{ font-family: \"JetBrains Mono\", \"Cascadia Mono\", \"Consolas\", monospace; "
+            f"font-size: 12px; font-weight: 400; color: {p['muted']}; }}"
+            f"QDialog#TranslateSettingsDialog QPushButton {{ border-radius: 8px; padding: 0px 16px; font-size: 13px; font-weight: 500; "
+            f"background-color: {p['elev']}; color: {p['text']}; border: 1px solid {border_strong}; }}"
+            f"QDialog#TranslateSettingsDialog QPushButton:hover {{ background-color: {p['elev_hover']}; }}"
+            f"QDialog#TranslateSettingsDialog QPushButton#SegBtn {{ background: transparent; border: none; border-radius: 6px; "
+            f"padding: 0px 12px; color: {p['text_2']}; font-size: 13px; font-weight: 500; }}"
+            f"QDialog#TranslateSettingsDialog QPushButton#SegBtn:hover {{ color: {p['text']}; background: transparent; }}"
+            f"QDialog#TranslateSettingsDialog QPushButton#SegBtnActive {{ background-color: {p['seg_sel']}; border: none; border-radius: 6px; "
+            f"padding: 0px 12px; color: {p['text']}; font-size: 13px; font-weight: 500; }}"
+            f"QDialog#TranslateSettingsDialog QPushButton#GhostBtn {{ background: transparent; color: {p['text_2']}; "
+            f"border: 1px solid {p['border']}; border-radius: 8px; padding: 0px 16px; font-size: 13px; font-weight: 500; }}"
+            f"QDialog#TranslateSettingsDialog QPushButton#GhostBtn:hover {{ background-color: {p['elev']}; color: {p['text']}; }}"
+            f"QDialog#TranslateSettingsDialog QToolButton#EyeBtn, QDialog#TranslateSettingsDialog QToolButton#CloseBtn {{ "
+            f"background: transparent; border: none; border-radius: 6px; padding: 0px; min-height: 0px; }}"
+            f"QDialog#TranslateSettingsDialog QToolButton#EyeBtn:hover, QDialog#TranslateSettingsDialog QToolButton#CloseBtn:hover {{ "
+            f"background-color: {p['elev']}; }}"
+            f"QDialog#TranslateSettingsDialog QPushButton#Danger {{ background: transparent; color: {err_fg}; "
+            f"border: 1px solid {p['border']}; border-radius: 8px; padding: 0px 16px; }}"
+            f"QDialog#TranslateSettingsDialog QPushButton#Danger:hover {{ background-color: {p['elev']}; }}"
+            f"QDialog#TranslateSettingsDialog QPushButton#Primary {{ background-color: {p['primary_bg']}; color: {p['primary_fg']}; "
+            f"border: 1px solid {p['primary_bg']}; border-radius: 8px; padding: 0px 16px; font-size: 13px; font-weight: 500; }}"
+            f"QDialog#TranslateSettingsDialog QPushButton#Primary:hover {{ background-color: {p['primary_hover']}; border-color: {p['primary_hover']}; }}"
+            f"QDialog#TranslateSettingsDialog QPushButton#Primary:disabled {{ background-color: {p['disabled_bg']}; "
             f"color: {p['disabled_fg']}; border-color: {p['border_soft']}; }}"
-            f"QLineEdit, QComboBox, QComboBox QAbstractItemView, QTableWidget "
-            f"{{ border-radius: 0px; }}"
+            f"QDialog#TranslateSettingsDialog QLineEdit {{ background-color: {recessed}; color: {p['text']}; "
+            f"border: 1px solid {border_strong}; border-radius: 8px; padding: 0px 12px; font-size: 13px; }}"
+            f"QDialog#TranslateSettingsDialog QLineEdit:focus {{ border-color: {p['accent']}; }}"
+            f"QDialog#TranslateSettingsDialog QLineEdit#MonoKeyInput {{ background: transparent; border: none; padding: 0px 4px 0px 12px; "
+            f"font-family: \"JetBrains Mono\", \"Cascadia Mono\", \"Consolas\", monospace; font-size: 12px; }}"
+            f"QDialog#TranslateSettingsDialog QComboBox {{ background-color: {recessed}; color: {p['text']}; "
+            f"border: 1px solid {border_strong}; border-radius: 8px; padding: 0px 32px 0px 16px; font-size: 13px; }}"
+            f"QDialog#TranslateSettingsDialog QFrame#CardHeaderDivider {{ background-color: {p['border']}; border: none; }}"
+            f"QDialog#TranslateSettingsDialog QComboBox:focus {{ border-color: {p['accent']}; }}"
+            f"QDialog#TranslateSettingsDialog QComboBox:disabled {{ color: {p['muted']}; border-color: {p['border']}; }}"
+            f"QDialog#TranslateSettingsDialog QComboBox QAbstractItemView {{ background-color: {p['card']}; color: {p['text']}; "
+            f"border: 1px solid {p['border']}; border-radius: 8px; selection-background-color: {p['elev']}; padding: 4px; }}"
+            f"QDialog#TranslateSettingsDialog QTableWidget {{ background-color: {recessed}; color: {p['text']}; "
+            f"border: 1px solid {p['border']}; border-radius: 10px; gridline-color: {p['border_soft']}; }}"
         )
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -209,9 +314,10 @@ class TranslateSettingsDialog(QDialog):
 
         # Header
         hdr = QHBoxLayout()
-        hdr.setContentsMargins(18, 14, 16, 12)
+        hdr.setContentsMargins(24, 20, 20, 16)
+        hdr.setSpacing(16)
         hdr_txt = QVBoxLayout()
-        hdr_txt.setSpacing(2)
+        hdr_txt.setSpacing(4)
         title_lbl = QLabel(
             self._t("tr_gate_title") if self._gate_mode else self._t("tr_settings_title")
         )
@@ -225,64 +331,65 @@ class TranslateSettingsDialog(QDialog):
         hdr_txt.addWidget(sub_lbl)
         hdr.addLayout(hdr_txt, 1)
 
-        self._btn_close_x = QPushButton("×")
-        self._btn_close_x.setObjectName("GhostBtn")
-        self._btn_close_x.setFixedSize(28, 28)
+        self._btn_close_x = QToolButton()
+        self._btn_close_x.setObjectName("CloseBtn")
+        self._btn_close_x.setIcon(_make_lucide_icon("close", p["muted"], 16))
+        self._btn_close_x.setFixedSize(32, 32)
+        self._btn_close_x.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_close_x.clicked.connect(self.reject)
-        self._btn_close_x.setVisible(not self._gate_mode)
         hdr.addWidget(self._btn_close_x, 0, Qt.AlignmentFlag.AlignTop)
         root.addLayout(hdr)
         root.addWidget(self._divider())
 
         body = QVBoxLayout()
-        body.setContentsMargins(26, 14, 26, 13)
-        body.setSpacing(12)
+        body.setContentsMargins(24, 20, 24, 24)
+        body.setSpacing(20)
 
-        # Top sub-tabs: API Keys & Verify | Glossary
+        # Top sub-tabs: API connection | Glossary (N)
         tab_track = QFrame()
         tab_track.setObjectName("SegTrack")
         tl = QHBoxLayout(tab_track)
-        tl.setContentsMargins(3, 3, 3, 3)
+        tl.setContentsMargins(4, 4, 4, 4)
         tl.setSpacing(4)
         self._tab_api_btn = QPushButton(self._t("tr_tab_api").replace("&", "&&"))
         self._tab_api_btn.setObjectName("SegBtnActive")
-        self._tab_api_btn.setFixedHeight(30)
+        self._tab_api_btn.setFixedHeight(32)
         self._tab_api_btn.clicked.connect(lambda: self._switch_page(0))
         tl.addWidget(self._tab_api_btn, 1)
         self._tab_glossary_btn = QPushButton(self._t("tr_tab_glossary", count=0))
         self._tab_glossary_btn.setObjectName("SegBtn")
-        self._tab_glossary_btn.setFixedHeight(30)
+        self._tab_glossary_btn.setFixedHeight(32)
         self._tab_glossary_btn.clicked.connect(lambda: self._switch_page(1))
         tl.addWidget(self._tab_glossary_btn, 1)
         body.addWidget(tab_track)
 
         self._pages = QStackedWidget()
 
-        # Page 0: Step 1 (Provider + API Key -> Verify) -> Step 2 (Allowed Model Search & Select)
+        # Page 0: Provider + API Key -> Verify -> Model Search & Select
         api_page = QWidget()
         api_page.setObjectName("TransparentPane")
         al = QVBoxLayout(api_page)
-        al.setContentsMargins(8, 6, 8, 0)
-        al.setSpacing(12)
+        al.setContentsMargins(0, 0, 0, 0)
+        al.setSpacing(16)
 
-        # Centered 2-column form grid nudged gently toward the middle
         form_grid = QGridLayout()
         form_grid.setContentsMargins(0, 0, 0, 0)
-        form_grid.setHorizontalSpacing(14)
+        form_grid.setHorizontalSpacing(16)
         form_grid.setVerticalSpacing(12)
-        form_grid.setColumnMinimumWidth(0, 136)
+        form_grid.setColumnMinimumWidth(0, 112)
         form_grid.setColumnStretch(1, 1)
 
         p_lbl = QLabel(self._t("tr_provider_label"))
-        p_lbl.setWordWrap(True)
-        p_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        form_grid.addWidget(p_lbl, 0, 0, Qt.AlignmentFlag.AlignCenter)
+        p_lbl.setObjectName("FieldLabel")
+        p_lbl.setFixedWidth(112)
+        p_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        form_grid.addWidget(p_lbl, 0, 0)
 
         prov_track = QFrame()
         prov_track.setObjectName("SegTrack")
         pl = QHBoxLayout(prov_track)
-        pl.setContentsMargins(3, 3, 3, 3)
-        pl.setSpacing(3)
+        pl.setContentsMargins(4, 4, 4, 4)
+        pl.setSpacing(4)
         self._prov_btns: dict[TranslationProvider, QPushButton] = {}
         for prov in (
             TranslationProvider.GEMINI,
@@ -290,113 +397,143 @@ class TranslateSettingsDialog(QDialog):
             TranslationProvider.DEEPSEEK,
             TranslationProvider.OPENROUTER,
         ):
-            btn = QPushButton(PROVIDER_SPECS[prov].display_name)
+            btn = QPushButton(_PROVIDER_SHORT_NAMES[prov])
             btn.setObjectName("SegBtn")
-            btn.setFixedHeight(28)
+            btn.setFixedHeight(32)
             btn.clicked.connect(lambda _=False, pr=prov: self._select_provider(pr, load_inputs=True))
             pl.addWidget(btn, 1)
             self._prov_btns[prov] = btn
         form_grid.addWidget(prov_track, 0, 1)
 
-        # Step 1: API key row + Verify
+        # Step 1: API key input (with embedded eye toggle) + Verify
         k_lbl = QLabel(self._t("tr_key_label"))
-        k_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        form_grid.addWidget(k_lbl, 1, 0, Qt.AlignmentFlag.AlignCenter)
+        k_lbl.setObjectName("FieldLabel")
+        k_lbl.setFixedWidth(112)
+        k_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        form_grid.addWidget(k_lbl, 1, 0)
 
         key_box = QHBoxLayout()
-        key_box.setSpacing(6)
+        key_box.setSpacing(8)
+        self._key_wrap = QFrame()
+        self._key_wrap.setObjectName("KeyInputWrap")
+        self._key_wrap.setFixedHeight(36)
+        self._key_wrap.setProperty("focused", False)
+        kw_l = QHBoxLayout(self._key_wrap)
+        kw_l.setContentsMargins(0, 0, 4, 0)
+        kw_l.setSpacing(4)
+
         self._key_edit = QLineEdit()
-        self._key_edit.setFixedHeight(32)
+        self._key_edit.setObjectName("MonoKeyInput")
+        self._key_edit.setFixedHeight(34)
         self._key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self._key_edit.setPlaceholderText(self._t("tr_key_placeholder"))
         self._key_edit.textChanged.connect(self._on_key_edited)
-        key_box.addWidget(self._key_edit, 1)
+        self._key_edit.installEventFilter(self)
+        kw_l.addWidget(self._key_edit, 1)
 
-        self._btn_eye = QPushButton("Show")
-        self._btn_eye.setFixedHeight(32)
+        self._btn_eye = QToolButton()
+        self._btn_eye.setObjectName("EyeBtn")
+        self._btn_eye.setIcon(_make_lucide_icon("eye", p["muted"], 16))
+        self._btn_eye.setFixedSize(28, 28)
+        self._btn_eye.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_eye.setToolTip("Show or hide key")
         self._btn_eye.clicked.connect(self._toggle_key_visibility)
-        key_box.addWidget(self._btn_eye)
+        kw_l.addWidget(self._btn_eye, 0, Qt.AlignmentFlag.AlignVCenter)
+        key_box.addWidget(self._key_wrap, 1)
 
         self._btn_verify = QPushButton(self._t("tr_verify_btn").replace("&", "&&"))
-        self._btn_verify.setObjectName("Primary")
-        self._btn_verify.setFixedHeight(32)
+        self._btn_verify.setFixedHeight(36)
         self._btn_verify.clicked.connect(self._start_verify)
         key_box.addWidget(self._btn_verify)
         form_grid.addLayout(key_box, 1, 1)
 
         # Step 2: Model selector (locked until API verified; searchable when list is large)
         m_lbl = QLabel(self._t("tr_model_label"))
-        m_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        form_grid.addWidget(m_lbl, 2, 0, Qt.AlignmentFlag.AlignCenter)
+        m_lbl.setObjectName("FieldLabel")
+        m_lbl.setFixedWidth(112)
+        m_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        m_lbl.setContentsMargins(0, 8, 0, 0)
+        form_grid.addWidget(m_lbl, 2, 0)
 
         m_col = QVBoxLayout()
-        m_col.setSpacing(6)
+        m_col.setSpacing(8)
         self._model_filter_edit = QLineEdit()
-        self._model_filter_edit.setFixedHeight(32)
+        self._model_filter_edit.setFixedHeight(36)
         self._model_filter_edit.textChanged.connect(self._on_model_filter_changed)
         self._model_filter_edit.setVisible(False)
         m_col.addWidget(self._model_filter_edit)
 
         self._model_combo = QComboBox()
         self._model_combo.setEditable(False)
-        self._model_combo.setFixedHeight(32)
+        self._model_combo.setFixedHeight(36)
         self._model_combo.currentIndexChanged.connect(self._on_model_selected)
         m_col.addWidget(self._model_combo)
         form_grid.addLayout(m_col, 2, 1)
 
         al.addLayout(form_grid)
 
-        # Easy-to-spot Verification Banner
+        # Quiet Studio Cue Status Card
         self._verify_banner = QFrame()
-        vb_l = QVBoxLayout(self._verify_banner)
-        vb_l.setContentsMargins(12, 10, 12, 10)
-        vb_l.setSpacing(3)
+        self._verify_banner.setObjectName("StatusCard")
+        vb_row = QHBoxLayout(self._verify_banner)
+        vb_row.setContentsMargins(16, 12, 16, 12)
+        vb_row.setSpacing(12)
+
+        self._cue_dot = QFrame()
+        self._cue_dot.setFixedSize(8, 8)
+        vb_row.addWidget(self._cue_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        vb_l = QVBoxLayout()
+        vb_l.setSpacing(2)
         self._verify_title = QLabel()
+        self._verify_title.setObjectName("StatusTitle")
         self._verify_title.setWordWrap(True)
         vb_l.addWidget(self._verify_title)
         self._verify_detail = QLabel()
+        self._verify_detail.setObjectName("StatusDetail")
         self._verify_detail.setWordWrap(True)
-        self._verify_detail.setStyleSheet("font-weight: normal; font-size: 11px;")
         vb_l.addWidget(self._verify_detail)
+        vb_row.addLayout(vb_l, 1)
+
+        self._verify_meta = QLabel()
+        self._verify_meta.setObjectName("StatusMeta")
+        self._verify_meta.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        vb_row.addWidget(self._verify_meta, 0, Qt.AlignmentFlag.AlignVCenter)
         al.addWidget(self._verify_banner)
         al.addStretch(1)
         al.addWidget(self._divider())
 
-        # Footer: lock/status centered in left column; action/Save flush at right corner,
-        # vertically centered cleanly between divider and dialog bottom (12px top == 12px bottom).
+        # Footer
         f_row = QHBoxLayout()
         f_row.setContentsMargins(0, 0, 0, 0)
-        f_row.setSpacing(12)
+        f_row.setSpacing(8)
 
-        left_footer = QHBoxLayout()
-        left_footer.setContentsMargins(0, 0, 0, 0)
+        self._lock_icon = QLabel()
+        self._lock_icon.setFixedSize(16, 16)
+        f_row.addWidget(self._lock_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+
         self._lock_badge = QLabel()
-        self._lock_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._lock_badge.setWordWrap(False)
-        self._lock_badge.setFixedHeight(32)
-        left_footer.addWidget(self._lock_badge, 1)
-        f_row.addLayout(left_footer, 1)
+        self._lock_badge.setObjectName("FooterNote")
+        self._lock_badge.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._lock_badge.setFixedHeight(36)
+        f_row.addWidget(self._lock_badge, 1)
 
-        right_footer = QHBoxLayout()
-        right_footer.setContentsMargins(0, 0, 0, 0)
-        right_footer.setSpacing(8)
-        right_footer.addStretch(1)
         if self._gate_mode:
             self._btn_back_review = QPushButton(self._t("tr_back_review_btn"))
-            self._btn_back_review.setFixedHeight(32)
+            self._btn_back_review.setObjectName("GhostBtn")
+            self._btn_back_review.setFixedHeight(36)
             self._btn_back_review.clicked.connect(self.reject)
-            right_footer.addWidget(self._btn_back_review)
+            f_row.addWidget(self._btn_back_review)
 
         self._btn_continue = QPushButton(
             self._t("tr_continue_btn") if self._gate_mode else self._t("save_edit")
         )
         self._btn_continue.setObjectName("Primary")
-        self._btn_continue.setFixedHeight(32)
+        self._btn_continue.setFixedHeight(36)
         if not self._gate_mode:
-            self._btn_continue.setMinimumWidth(110)
+            self._btn_continue.setMinimumWidth(84)
         self._btn_continue.clicked.connect(self._on_continue_clicked)
-        right_footer.addWidget(self._btn_continue)
-        f_row.addLayout(right_footer, 1)
+        f_row.addWidget(self._btn_continue)
 
         al.addLayout(f_row)
 
@@ -406,8 +543,8 @@ class TranslateSettingsDialog(QDialog):
         gl_page = QWidget()
         gl_page.setObjectName("TransparentPane")
         gl = QVBoxLayout(gl_page)
-        gl.setContentsMargins(0, 2, 0, 0)
-        gl.setSpacing(10)
+        gl.setContentsMargins(0, 0, 0, 0)
+        gl.setSpacing(16)
 
         gl_hint = QLabel(self._t("tr_glossary_hint"))
         gl_hint.setObjectName("Muted")
@@ -426,19 +563,24 @@ class TranslateSettingsDialog(QDialog):
         g_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         g_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         gl.addWidget(self._glossary_table, 1)
+        gl.addWidget(self._divider())
 
         gl_btns = QHBoxLayout()
+        gl_btns.setContentsMargins(0, 0, 0, 0)
         gl_btns.setSpacing(8)
         btn_add = QPushButton(self._t("tr_glossary_add"))
+        btn_add.setFixedHeight(36)
         btn_add.clicked.connect(self._add_glossary_row)
         gl_btns.addWidget(btn_add)
         btn_del = QPushButton(self._t("tr_glossary_del"))
-        btn_del.setObjectName("Danger")
+        btn_del.setObjectName("GhostBtn")
+        btn_del.setFixedHeight(36)
         btn_del.clicked.connect(self._delete_glossary_row)
         gl_btns.addWidget(btn_del)
         gl_btns.addStretch(1)
         btn_save_gl = QPushButton(self._t("tr_glossary_save"))
         btn_save_gl.setObjectName("Primary")
+        btn_save_gl.setFixedHeight(36)
         btn_save_gl.clicked.connect(self._save_glossary_rows)
         gl_btns.addWidget(btn_save_gl)
         gl.addLayout(gl_btns)
@@ -475,7 +617,9 @@ class TranslateSettingsDialog(QDialog):
         self._key_edit.setEchoMode(
             QLineEdit.EchoMode.Normal if is_pw else QLineEdit.EchoMode.Password
         )
-        self._btn_eye.setText("Hide" if is_pw else "Show")
+        self._btn_eye.setIcon(
+            _make_lucide_icon("eye_off" if is_pw else "eye", self._p["muted"], 16)
+        )
 
     def _current_key(self) -> str:
         return self._key_edit.text().strip()
@@ -521,7 +665,7 @@ class TranslateSettingsDialog(QDialog):
         query = self._model_filter_edit.text().strip().lower()
         filtered = [m for m in models if not query or query in m.lower()] if query else models
         for m in filtered:
-            label = f"★ {m}" if m in rec_set else m
+            label = f"{m} (Recommended)" if m in rec_set else m
             self._model_combo.addItem(label, m)
 
         self._model_combo.setEnabled(bool(filtered))
@@ -568,51 +712,47 @@ class TranslateSettingsDialog(QDialog):
         self._sync_banner_to_current_state()
         self._update_gate_controls()
 
-    def _set_banner(self, kind: str, title: str, detail: str) -> None:
+    def _set_banner(self, kind: str, title: str, detail: str, meta: str = "") -> None:
         p = self._p
         if kind == "ok":
-            bg = "#102819" if self._is_dark else "#dcfce7"
-            border = p["green_fg"]
-            fg = p["green_fg"]
+            dot_col = p["green_fg"]
         elif kind == "err":
-            bg = "#2c1414" if self._is_dark else "#fee2e2"
-            border = "#dc2626"
-            fg = "#fecaca" if self._is_dark else "#991b1b"
+            dot_col = p.get("red_fg", "#e5484d")
         else:
-            bg = p["inner"]
-            border = p["border"]
-            fg = p["text"]
-        self._verify_banner.setStyleSheet(
-            f"QFrame {{ background-color: {bg}; border: 1px solid {border}; border-radius: 0px; }}"
-            f"QLabel {{ background: transparent; border: none; color: {fg}; }}"
+            dot_col = p["accent"]
+        self._cue_dot.setStyleSheet(
+            f"background-color: {dot_col}; border: none; border-radius: 4px;"
         )
         self._verify_title.setText(title)
         self._verify_detail.setText(detail)
+        self._verify_meta.setText(meta)
 
     def _sync_banner_to_current_state(self) -> None:
         if self.is_current_verified():
-            spec = PROVIDER_SPECS[self._provider]
+            short = _PROVIDER_SHORT_NAMES[self._provider]
             models = self._current_models_list()
             chosen = self._current_model()
             self._set_banner(
                 "ok",
-                f"✔  {spec.display_name} ({chosen})",
-                f"{self._t('tr_unlock_badge')} · {len(models)} models loaded",
+                f"{short} · {chosen}",
+                self._t("tr_unlock_badge"),
+                f"{len(models)} models",
             )
         else:
             self._set_banner(
                 "idle",
-                f"ℹ  {self._t('tr_verify_idle_title')}",
+                self._t("tr_verify_idle_title"),
                 self._t("tr_verify_idle_detail"),
+                "Locked",
             )
 
     def _update_gate_controls(self) -> None:
         ok = self.is_current_verified()
-        self._lock_badge.setText(
-            f"✔  {self._t('tr_unlock_badge')}" if ok else f"🔒  {self._t('tr_lock_badge')}"
+        self._lock_icon.setPixmap(
+            _make_lucide_icon("check" if ok else "info", self._p["muted"], 16).pixmap(16, 16)
         )
-        self._lock_badge.setStyleSheet(
-            f"color: {self._p['green_fg'] if ok else self._p['amber_fg']};"
+        self._lock_badge.setText(
+            self._t("tr_footer_verified") if ok else self._t("tr_lock_badge")
         )
         self._btn_continue.setEnabled(ok if self._gate_mode else True)
 
@@ -625,8 +765,9 @@ class TranslateSettingsDialog(QDialog):
         self._btn_verify.setEnabled(False)
         self._set_banner(
             "idle",
-            f"⏳  {self._t('tr_verifying')}",
+            self._t("tr_verifying"),
             PROVIDER_SPECS[self._provider].display_name,
+            "Checking",
         )
 
         self._verify_worker = VerifyApiWorker(self._provider, key, preferred, self)
@@ -649,8 +790,9 @@ class TranslateSettingsDialog(QDialog):
             self._refresh_model_dropdown()
             self._set_banner(
                 "ok",
-                f"✔  {spec.display_name} ({res.model}) · {res.latency_ms} ms",
+                f"{_PROVIDER_SHORT_NAMES[res.provider]} · {res.model}",
                 res.detail,
+                f"{len(res.available_models)} models",
             )
             if self._on_toast is not None:
                 self._on_toast(
@@ -668,8 +810,9 @@ class TranslateSettingsDialog(QDialog):
             self._refresh_model_dropdown()
             self._set_banner(
                 "err",
-                f"✖  {spec.display_name} ({res.error_kind.value})",
+                f"{_PROVIDER_SHORT_NAMES[res.provider]} rejected the key",
                 res.detail,
+                "0 models",
             )
             if self._on_toast is not None:
                 self._on_toast(False, self._t("tr_verify_fail_toast", detail=res.detail))

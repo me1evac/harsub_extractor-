@@ -11,7 +11,7 @@ from hardsub_extractor.effect_plugins import EffectControlSpec
 
 EFFECT_ID = "gaussian_blur"
 EFFECT_NAME = "Gaussian Blur"
-EFFECT_CATEGORY = "Video Effects -> Blur"
+EFFECT_CATEGORY = "Blur"
 
 EFFECT_CONTROLS = [
     EffectControlSpec(

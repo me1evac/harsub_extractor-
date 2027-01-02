@@ -104,11 +104,11 @@ def test_translate_dialog_locks_models_until_verified_and_supports_search() -> N
     dlg.show()
     app.processEvents()
     try:
-        # API settings modal uses sharp 0px corners and flat transparent Save buttons (white text, no white fill).
+        # Unslopped dialog uses nested radii (14px dialog -> 10px cards -> 8px controls) and primary fill button.
         dlg_css = dlg.styleSheet()
-        assert "border-radius: 0px" in dlg_css
-        assert "border-radius: 12px" not in dlg_css
-        assert "background-color: transparent; color: #ffffff;" in dlg_css
+        assert "border-radius: 14px" in dlg_css
+        assert "border-radius: 8px" in dlg_css
+        assert "QPushButton#Primary { background-color:" in dlg_css
 
         # Before verification: Model dropdown is locked and Continue is disabled.
         assert not dlg._model_combo.isEnabled()
