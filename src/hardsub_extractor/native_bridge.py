@@ -62,6 +62,21 @@ class _HS_StreamProgress(ctypes.Structure):
     ]
 
 
+class _HS_MaskDesc(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_float),
+        ("y", ctypes.c_float),
+        ("w", ctypes.c_float),
+        ("h", ctypes.c_float),
+        ("blur_sigma", ctypes.c_float),
+        ("feather", ctypes.c_float),
+        ("opacity", ctypes.c_float),
+        ("enabled", ctypes.c_int32),
+        ("effect_id", ctypes.c_char_p),
+        ("params", ctypes.c_float * 4),
+    ]
+
+
 @dataclass(frozen=True)
 class NativeMemoryStats:
     total_phys_mb: int
@@ -225,6 +240,57 @@ def _configure_signatures(lib: Any) -> None:
 
     lib.hs_stream_close.argtypes = [ctypes.c_void_p]
     lib.hs_stream_close.restype = None
+
+    lib.hs_composite_masks_bgr.argtypes = [
+        u8p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        u8p,
+        ctypes.c_int,
+        ctypes.POINTER(_HS_MaskDesc),
+        ctypes.c_int,
+    ]
+    lib.hs_composite_masks_bgr.restype = ctypes.c_int
+
+    lib.hs_gl_create.argtypes = []
+    lib.hs_gl_create.restype = ctypes.c_void_p
+
+    lib.hs_gl_destroy.argtypes = [ctypes.c_void_p]
+    lib.hs_gl_destroy.restype = None
+
+    lib.hs_gl_is_ready.argtypes = [ctypes.c_void_p]
+    lib.hs_gl_is_ready.restype = ctypes.c_int
+
+    lib.hs_gl_last_error.argtypes = [ctypes.c_void_p]
+    lib.hs_gl_last_error.restype = ctypes.c_char_p
+
+    lib.hs_gl_compile_effect.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    lib.hs_gl_compile_effect.restype = ctypes.c_int
+
+    lib.hs_gl_upload_bgr_frame.argtypes = [
+        ctypes.c_void_p,
+        u8p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+    ]
+    lib.hs_gl_upload_bgr_frame.restype = ctypes.c_int
+
+    lib.hs_gl_render_composite.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.POINTER(_HS_MaskDesc),
+        ctypes.c_int,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_float,
+    ]
+    lib.hs_gl_render_composite.restype = ctypes.c_int
 
 
 def is_native_available() -> bool:
@@ -496,3 +562,170 @@ class NativeEventStream:
 
     def __exit__(self, *args: Any) -> None:
         self.close()
+
+
+def _pack_mask_descs(
+    masks: list[Any], time_ms: int
+) -> tuple[ctypes.Array[_HS_MaskDesc] | None, int, list[bytes]]:
+    active: list[Any] = []
+    for m in masks:
+        is_act = getattr(m, "is_active_at", None)
+        if callable(is_act):
+            if not is_act(time_ms):
+                continue
+        elif not (getattr(m, "enabled", True) and getattr(m, "has_blur", True)):
+            continue
+        active.append(m.clamped() if callable(getattr(m, "clamped", None)) else m)
+    if not active:
+        return None, 0, []
+
+    keep_alive: list[bytes] = []
+    arr = (_HS_MaskDesc * len(active))()
+    for i, m in enumerate(active):
+        eff = str(getattr(m, "effect_id", "gaussian_blur") or "gaussian_blur").encode("utf-8")
+        keep_alive.append(eff)
+        p_dict = getattr(m, "params", None) or {}
+        p_arr = (ctypes.c_float * 4)(
+            float(p_dict.get("param0", getattr(m, "blur_sigma", 12.0))),
+            float(p_dict.get("param1", getattr(m, "feather", 4))),
+            float(p_dict.get("param2", getattr(m, "opacity", 0.95))),
+            float(p_dict.get("param3", 0.0)),
+        )
+        arr[i] = _HS_MaskDesc(
+            x=float(getattr(m, "x", 0.0)),
+            y=float(getattr(m, "y", 0.0)),
+            w=float(getattr(m, "w", 0.2)),
+            h=float(getattr(m, "h", 0.1)),
+            blur_sigma=float(getattr(m, "blur_sigma", 12.0)),
+            feather=float(getattr(m, "feather", 4.0)),
+            opacity=float(getattr(m, "opacity", 0.95)),
+            enabled=1,
+            effect_id=eff,
+            params=p_arr,
+        )
+    return arr, len(active), keep_alive
+
+
+def native_composite_masks_bgr(
+    frame_bgr: np.ndarray,
+    masks: list[Any],
+    time_ms: int,
+) -> np.ndarray | None:
+    """Fast C++ separable-box mask blur/feather/opacity compositor (fallback / export helper)."""
+    lib = _load_dll()
+    if (
+        lib is None
+        or frame_bgr is None
+        or frame_bgr.ndim != 3
+        or frame_bgr.shape[2] != 3
+        or frame_bgr.size == 0
+    ):
+        return None
+    src = np.ascontiguousarray(frame_bgr, dtype=np.uint8)
+    h, w = int(src.shape[0]), int(src.shape[1])
+    stride = int(src.strides[0]) if h > 1 else w * 3
+    arr, cnt, _keep = _pack_mask_descs(masks, time_ms)
+    if cnt == 0 or arr is None:
+        return src.copy()
+    out = np.empty_like(src)
+    out_stride = int(out.strides[0]) if h > 1 else w * 3
+    rc = lib.hs_composite_masks_bgr(
+        src.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        w,
+        h,
+        stride,
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        out_stride,
+        arr,
+        cnt,
+    )
+    return out if rc == 0 else None
+
+
+class NativeGLCompositor:
+    """Wrapper around C++ OpenGL 3.3 Core + GLSL shader compositor (inside current GL context)."""
+
+    def __init__(self) -> None:
+        self._lib = _load_dll()
+        self._handle: ctypes.c_void_p | None = None
+        if self._lib is not None:
+            h = self._lib.hs_gl_create()
+            if h:
+                self._handle = h
+
+    @property
+    def ready(self) -> bool:
+        return bool(self._lib and self._handle and self._lib.hs_gl_is_ready(self._handle))
+
+    @property
+    def last_error(self) -> str:
+        if not self._lib or not self._handle:
+            return "Native DLL or GL context unavailable"
+        raw = self._lib.hs_gl_last_error(self._handle)
+        return raw.decode("utf-8", errors="replace") if raw else ""
+
+    def compile_effect(self, effect_id: str, fragment_glsl: str) -> bool:
+        if not self.ready or not effect_id or not fragment_glsl:
+            return False
+        rc = self._lib.hs_gl_compile_effect(
+            self._handle,
+            effect_id.encode("utf-8"),
+            fragment_glsl.encode("utf-8"),
+        )
+        return rc == 0
+
+    def upload_frame(self, frame_bgr: np.ndarray) -> bool:
+        if (
+            not self.ready
+            or frame_bgr is None
+            or frame_bgr.ndim != 3
+            or frame_bgr.shape[2] != 3
+            or frame_bgr.size == 0
+        ):
+            return False
+        src = np.ascontiguousarray(frame_bgr, dtype=np.uint8)
+        h, w = int(src.shape[0]), int(src.shape[1])
+        stride = int(src.strides[0]) if h > 1 else w * 3
+        rc = self._lib.hs_gl_upload_bgr_frame(
+            self._handle,
+            src.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            w,
+            h,
+            stride,
+        )
+        return rc == 0
+
+    def render(
+        self,
+        *,
+        target_fbo: int,
+        vp_x: int,
+        vp_y: int,
+        vp_w: int,
+        vp_h: int,
+        masks: list[Any],
+        time_ms: int,
+        bg_rgb: tuple[float, float, float] = (0.063, 0.063, 0.071),
+    ) -> bool:
+        if not self.ready:
+            return False
+        arr, cnt, _keep = _pack_mask_descs(masks, time_ms)
+        rc = self._lib.hs_gl_render_composite(
+            self._handle,
+            int(target_fbo),
+            int(vp_x),
+            int(vp_y),
+            int(vp_w),
+            int(vp_h),
+            arr,
+            cnt,
+            float(bg_rgb[0]),
+            float(bg_rgb[1]),
+            float(bg_rgb[2]),
+        )
+        return rc == 0
+
+    def close(self) -> None:
+        if self._lib is not None and self._handle is not None:
+            self._lib.hs_gl_destroy(self._handle)
+            self._handle = None

@@ -60,8 +60,35 @@ EFFECT_CONTROLS = [
 ]
 
 
+GLSL_FRAGMENT = """#version 330 core
+in vec2 v_uv;
+out vec4 fragColor;
+uniform sampler2D u_tex;
+uniform vec2 u_texel;
+uniform vec4 u_rect;
+uniform float u_param0;
+
+void main() {
+    vec2 rmin = u_rect.xy;
+    vec2 rmax = u_rect.xy + u_rect.zw;
+    float step_px = max(0.75, max(0.5, u_param0) * 0.28);
+    vec4 acc = vec4(0.0);
+    float wsum = 0.0;
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            float w = exp(-0.22 * float(dx * dx + dy * dy));
+            vec2 suv = clamp(v_uv + vec2(float(dx), float(dy)) * step_px * u_texel, rmin, rmax);
+            acc += texture(u_tex, suv) * w;
+            wsum += w;
+        }
+    }
+    fragColor = acc / max(1e-5, wsum);
+}
+"""
+
+
 def apply_preview_roi(roi_bgr: np.ndarray, mask: Any) -> np.ndarray:
-    """Apply OpenCV Gaussian Blur to the cropped mask region for live preview."""
+    """CPU fallback Gaussian Blur when OpenGL GLSL preview is unavailable."""
     sigma = max(0.5, float(getattr(mask, "blur_sigma", 12.0)))
     ksize = int(round(sigma * 2.5)) * 2 + 1
     ksize = max(3, min(45, ksize))

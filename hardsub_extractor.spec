@@ -36,6 +36,8 @@ hiddenimports = [
     "hardsub_extractor.gui.roi_canvas",
     "hardsub_extractor.gui.translate_dialog",
     "hardsub_extractor.gui.tts_dialog",
+    "PySide6.QtOpenGL",
+    "PySide6.QtOpenGLWidgets",
     "hardsub_extractor.i18n",
     "hardsub_extractor.models",
     "hardsub_extractor.native_bridge",

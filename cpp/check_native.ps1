@@ -52,7 +52,7 @@ $DllPath = Join-Path $RepoRoot "src\hardsub_extractor\bin\hardsub_native.dll"
 
 Write-Host "[fuzz] Compiling fuzz_native.exe..."
 & $Compiler -O2 @StrictFlags $FuzzSrc $DllPath -o $FuzzExe `
-    -static-libgcc -static-libstdc++ "-Wl,-Bstatic" -lwinpthread "-Wl,-Bdynamic"
+    -static-libgcc -static-libstdc++ "-Wl,-Bstatic" -lwinpthread "-Wl,-Bdynamic" -lopengl32
 if ($LASTEXITCODE -ne 0) {
     throw "Fuzzer compilation failed"
 }

@@ -56,6 +56,44 @@ void* hs_stream_open(
     const char* hw_flags_newline_utf8,
     const char* hw_name_utf8
 );
+struct HS_MaskDesc {
+    float x;
+    float y;
+    float w;
+    float h;
+    float blur_sigma;
+    float feather;
+    float opacity;
+    int32_t enabled;
+    const char* effect_id;
+    float params[4];
+};
+int hs_composite_masks_bgr(
+    const uint8_t* src_bgr,
+    int width,
+    int height,
+    int src_stride,
+    uint8_t* dst_bgr,
+    int dst_stride,
+    const HS_MaskDesc* masks,
+    int mask_count
+);
+int hs_gl_is_ready(void* ctx);
+int hs_gl_compile_effect(void* ctx, const char* effect_id, const char* fragment_glsl);
+int hs_gl_upload_bgr_frame(void* ctx, const uint8_t* bgr_data, int width, int height, int stride);
+int hs_gl_render_composite(
+    void* ctx,
+    uint32_t target_fbo,
+    int vp_x,
+    int vp_y,
+    int vp_w,
+    int vp_h,
+    const HS_MaskDesc* masks,
+    int mask_count,
+    float bg_r,
+    float bg_g,
+    float bg_b
+);
 }
 
 namespace {
@@ -162,6 +200,50 @@ int main() {
         std::swap(mask_a, mask_b);
     }
 
-    std::printf("fuzz_native: 3000 randomized + poisoned ABI checks PASSED\n");
+    // 3. Stage 4 Compositor & Mask ABI fuzz loop (1,000 iterations)
+    if (fuzz_assert(hs_composite_masks_bgr(nullptr, 10, 10, 0, bgr_buf.data(), 0, nullptr, 0) == -1,
+                    "null compositor src rejected")) return 1;
+    if (fuzz_assert(hs_gl_is_ready(nullptr) == 0, "null gl ctx not ready")) return 1;
+    if (fuzz_assert(hs_gl_compile_effect(nullptr, "x", "y") == -1, "null gl compile rejected")) return 1;
+    if (fuzz_assert(hs_gl_upload_bgr_frame(nullptr, bgr_buf.data(), 10, 10, 0) == -1, "null gl upload rejected")) return 1;
+    if (fuzz_assert(hs_gl_render_composite(nullptr, 0U, 0, 0, 10, 10, nullptr, 0, 0.0f, 0.0f, 0.0f) == -1,
+                    "null gl render rejected")) return 1;
+
+    std::vector<uint8_t> comp_out(256U * 160U * 3U, 0U);
+    const float qnan_f = std::numeric_limits<float>::quiet_NaN();
+    for (int iter = 0; iter < 1000; ++iter) {
+        const uint64_t r1 = splitmix64(rng);
+        const uint64_t r2 = splitmix64(rng);
+        const int w = 1 + static_cast<int>(r1 % 192U);
+        const int h = 1 + static_cast<int>(r2 % 128U);
+        const int s_pad = static_cast<int>(r1 % 16U);
+        const int d_pad = static_cast<int>(r2 % 16U);
+        const int ss = (s_pad == 0) ? 0 : (w * 3 + s_pad);
+        const int ds = (d_pad == 0) ? 0 : (w * 3 + d_pad);
+        const size_t sb = static_cast<size_t>(ss == 0 ? w * 3 : ss) * static_cast<size_t>(h);
+        const size_t db = static_cast<size_t>(ds == 0 ? w * 3 : ds) * static_cast<size_t>(h);
+        if (bgr_buf.size() < sb) bgr_buf.resize(sb);
+        if (comp_out.size() < db) comp_out.resize(db);
+
+        HS_MaskDesc masks[3]{};
+        for (int mi = 0; mi < 3; ++mi) {
+            const uint64_t rm = splitmix64(rng);
+            masks[mi].x = (iter % 17 == 0) ? qnan_f : (static_cast<float>(rm % 120U) / 100.0f - 0.1f);
+            masks[mi].y = static_cast<float>((rm >> 8U) % 120U) / 100.0f - 0.1f;
+            masks[mi].w = static_cast<float>((rm >> 16U) % 90U) / 100.0f;
+            masks[mi].h = static_cast<float>((rm >> 24U) % 90U) / 100.0f;
+            masks[mi].blur_sigma = static_cast<float>((rm >> 32U) % 60U);
+            masks[mi].feather = static_cast<float>((rm >> 40U) % 40U);
+            masks[mi].opacity = static_cast<float>((rm >> 48U) % 150U) / 100.0f;
+            masks[mi].enabled = (iter % 4 == 0 && mi == 2) ? 0 : 1;
+            masks[mi].effect_id = "gaussian_blur";
+        }
+        const int rc = hs_composite_masks_bgr(
+            bgr_buf.data(), w, h, ss, comp_out.data(), ds, masks, 3
+        );
+        if (fuzz_assert(rc == 0, "compositor fuzz succeeded")) return 1;
+    }
+
+    std::printf("fuzz_native: 4000 randomized + poisoned ABI + compositor checks PASSED\n");
     return 0;
 }

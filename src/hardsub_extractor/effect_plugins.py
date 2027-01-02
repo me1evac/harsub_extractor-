@@ -45,6 +45,7 @@ class EffectPlugin:
     apply_preview_roi: Callable[[np.ndarray, Any], np.ndarray]
     build_ffmpeg_filter: Callable[[Any], str]
     controls: tuple[EffectControlSpec, ...] = ()
+    glsl_fragment: str = ""
     source_path: str = ""
 
 
@@ -117,6 +118,15 @@ def load_effect_plugin(py_path: Path) -> EffectPlugin | None:
 
     raw_controls = getattr(module, "EFFECT_CONTROLS", ())
     controls = tuple(c for c in raw_controls if isinstance(c, EffectControlSpec))
+    glsl_src = getattr(module, "GLSL_FRAGMENT", "")
+    if not isinstance(glsl_src, str) or not glsl_src.strip():
+        for ext in (".frag", ".glsl"):
+            sidecar = py_path.with_suffix(ext)
+            if sidecar.is_file():
+                glsl_src = sidecar.read_text(encoding="utf-8", errors="replace")
+                break
+        else:
+            glsl_src = ""
 
     return EffectPlugin(
         effect_id=effect_id.strip(),
@@ -125,6 +135,7 @@ def load_effect_plugin(py_path: Path) -> EffectPlugin | None:
         apply_preview_roi=apply_fn,
         build_ffmpeg_filter=ffmpeg_fn,
         controls=controls,
+        glsl_fragment=glsl_src.strip(),
         source_path=str(py_path),
     )
 

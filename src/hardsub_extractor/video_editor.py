@@ -21,6 +21,7 @@ import numpy as np
 
 from .effect_plugins import get_effect_plugin
 from .models import ReviewStatus, SubtitleSegment
+from .native_bridge import native_composite_masks_bgr
 from .pipeline import find_ffmpeg
 
 _CACHE_ROOT = Path(__file__).resolve().parents[2] / ".hardsub_cache"
@@ -852,6 +853,11 @@ def render_masks_on_frame(
     active = [m.clamped() for m in masks if m.is_active_at(time_ms)]
     if not active or frame_bgr is None or frame_bgr.size == 0:
         return frame_bgr
+
+    if all((m.effect_id or "gaussian_blur") == "gaussian_blur" for m in active):
+        native_out = native_composite_masks_bgr(frame_bgr, active, time_ms)
+        if native_out is not None:
+            return native_out
 
     out = frame_bgr.copy()
     fh, fw = out.shape[:2]

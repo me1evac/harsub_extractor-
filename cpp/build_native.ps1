@@ -4,7 +4,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$Src = Join-Path $PSScriptRoot "hardsub_native.cpp"
+$Sources = @(
+    (Join-Path $PSScriptRoot "hardsub_native.cpp"),
+    (Join-Path $PSScriptRoot "hardsub_compositor.cpp")
+)
 $OutDir = Join-Path $RepoRoot "src\hardsub_extractor\bin"
 $OutDll = Join-Path $OutDir "hardsub_native.dll"
 
@@ -35,9 +38,9 @@ $StrictFlags = @(
     "-Wformat=2"
 )
 
-Write-Host "Building $OutDll with strict C++20 standards..."
-& $Compiler -O3 @StrictFlags -shared $Src -o $OutDll `
-    -static-libgcc -static-libstdc++ "-Wl,-Bstatic" -lwinpthread "-Wl,-Bdynamic" -lpsapi
+Write-Host "Building $OutDll with strict C++20 + OpenGL GLSL standards..."
+& $Compiler -O3 @StrictFlags -shared @Sources -o $OutDll `
+    -static-libgcc -static-libstdc++ "-Wl,-Bstatic" -lwinpthread "-Wl,-Bdynamic" -lpsapi -lopengl32
 
 if ($LASTEXITCODE -ne 0) {
     throw "Compilation failed with exit code $LASTEXITCODE"

@@ -530,3 +530,182 @@ def test_editor_delete_project_panel_source_with_undo(tmp_path) -> None:
         assert not any(c.track in ("V1", "A1") for c in ed._project.clips)
     finally:
         win.close()
+
+
+def test_monitor_mask_title_grab_and_gripping_cursor() -> None:
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QMouseEvent
+
+    app = _get_app()
+    win = HardSubApp()
+    win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    try:
+        win._video_path = "demo.mp4"
+        win._switch_tab("editor")
+        app.processEvents()
+        ed = win._editor_tab
+        ed._monitor.resize(640, 360)
+        ed._add_mask_rect(0.20, 0.50, 0.40, 0.20)
+        mask = ed._project.masks[0]
+        orig_x, orig_y = mask.x, mask.y
+
+        vr = ed._monitor._video_rect()
+        title_center = ed._monitor._mask_title_rect_px(mask, vr).center()
+
+        # Hover over title badge shows OpenHandCursor
+        ed._monitor.mouseMoveEvent(
+            QMouseEvent(
+                QMouseEvent.Type.MouseMove,
+                title_center,
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert ed._monitor.cursor().shape() == Qt.CursorShape.OpenHandCursor
+
+        # Press on title badge sets ClosedHandCursor (gripping hand) and drags mask
+        ed._monitor.mousePressEvent(
+            QMouseEvent(
+                QMouseEvent.Type.MouseButtonPress,
+                title_center,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert ed._monitor.cursor().shape() == Qt.CursorShape.ClosedHandCursor
+
+        moved_pt = title_center + QPointF(64.0, -36.0)
+        ed._monitor.mouseMoveEvent(
+            QMouseEvent(
+                QMouseEvent.Type.MouseMove,
+                moved_pt,
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert mask.x > orig_x
+        assert mask.y < orig_y
+
+        ed._monitor.mouseReleaseEvent(
+            QMouseEvent(
+                QMouseEvent.Type.MouseButtonRelease,
+                moved_pt,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert ed._monitor.cursor().shape() == Qt.CursorShape.OpenHandCursor
+
+        # Top-left and top-right corner masks smartly flip the title badge below the mask
+        ed._add_mask_rect(0.0, 0.0, 0.20, 0.15)
+        tl_mask = ed._project.masks[-1]
+        tl_r = ed._monitor._mask_rect_px(tl_mask, vr)
+        tl_title = ed._monitor._mask_title_rect_px(tl_mask, vr)
+        assert tl_title.top() >= tl_r.bottom() - 1e-6
+        assert tl_title.left() >= vr.left() - 1e-6
+
+        ed._add_mask_rect(0.85, 0.0, 0.15, 0.15)
+        tr_mask = ed._project.masks[-1]
+        tr_r = ed._monitor._mask_rect_px(tr_mask, vr)
+        tr_title = ed._monitor._mask_title_rect_px(tr_mask, vr)
+        assert tr_title.top() >= tr_r.bottom() - 1e-6
+        assert tr_title.right() <= vr.right() + 1e-6
+    finally:
+        win.close()
+
+
+def test_click_empty_area_deselects_mask_and_lists() -> None:
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QMouseEvent
+
+    app = _get_app()
+    win = HardSubApp()
+    win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    try:
+        win._video_path = "demo.mp4"
+        win._switch_tab("editor")
+        app.processEvents()
+        ed = win._editor_tab
+        ed._monitor.resize(640, 360)
+        ed._timeline.resize(640, 220)
+        ed._add_mask_rect(0.10, 0.10, 0.20, 0.20)
+        mask = ed._project.masks[0]
+        assert ed._selected_mask_id == mask.mask_id
+
+        # 1) Click empty space in Program Monitor -> deselects mask
+        vr = ed._monitor._video_rect()
+        empty_mon = QPointF(vr.left() + vr.width() * 0.85, vr.top() + vr.height() * 0.85)
+        ed._monitor.mousePressEvent(
+            QMouseEvent(
+                QMouseEvent.Type.MouseButtonPress,
+                empty_mon,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert ed._selected_mask_id is None
+        assert ed._monitor._selected_mask_id is None
+        assert ed._timeline._selected_mask_id is None
+
+        # 2) Re-select mask, then click empty area in Timeline -> deselects mask
+        ed._on_mask_layer_selected(mask.mask_id)
+        assert ed._selected_mask_id == mask.mask_id
+        ed._timeline.mousePressEvent(
+            QMouseEvent(
+                QMouseEvent.Type.MouseButtonPress,
+                QPointF(250.0, 200.0),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert ed._selected_mask_id is None
+        assert ed._monitor._selected_mask_id is None
+
+        # 3) Click empty space in Effects list -> clears list selection
+        ed._effects_list.setCurrentRow(0)
+        assert ed._effects_list.currentItem() is not None
+        ed._effects_list.mousePressEvent(
+            QMouseEvent(
+                QMouseEvent.Type.MouseButtonPress,
+                QPointF(10.0, 180.0),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert ed._effects_list.currentItem() is None
+
+        # 4) Selecting T1 on timeline does NOT show monitor blue border; clicking text on monitor DOES
+        ed._monitor._subtitle_text = "Xin chao"
+        ed._on_text_layer_selected()
+        assert ed._monitor._text_selected is False
+        text_pt = ed._monitor._text_hit_rect(vr).center()
+        ed._monitor.mousePressEvent(
+            QMouseEvent(
+                QMouseEvent.Type.MouseButtonPress,
+                text_pt,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert ed._monitor._text_selected is True
+        assert ed._selected_mask_id is None
+        ed._monitor.mousePressEvent(
+            QMouseEvent(
+                QMouseEvent.Type.MouseButtonPress,
+                empty_mon,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+        assert ed._monitor._text_selected is False
+    finally:
+        win.close()

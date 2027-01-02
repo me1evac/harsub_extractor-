@@ -9,10 +9,12 @@ import numpy as np
 
 from hardsub_extractor.models import ExtractionConfig, ROIRect
 from hardsub_extractor.native_bridge import (
+    NativeGLCompositor,
     clamp_ram_budget_mb,
     get_memory_stats,
     is_native_available,
     native_build_subtitle_mask,
+    native_composite_masks_bgr,
     native_compute_sharpness,
     native_has_subtitle_like_content,
     native_measure_mask_change,
@@ -121,3 +123,76 @@ def test_ctypes_ffi_fuzz_noncontiguous_and_edge_shapes() -> None:
         _ = native_has_subtitle_like_content(mask, min_ratio=float("nan"))
         sharp = native_compute_sharpness(roi)
         assert sharp is not None and np.isfinite(sharp) and sharp >= 0.0
+
+
+def test_phase2_cpp_and_glsl_shader_compositor() -> None:
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QOffscreenSurface, QOpenGLContext, QSurfaceFormat
+    from PySide6.QtWidgets import QApplication
+
+    from hardsub_extractor.effect_plugins import get_effect_plugin
+    from hardsub_extractor.video_editor import BlurMask
+
+    # 1. Verify gaussian_blur plugin exports GLSL fragment shader
+    plugin = get_effect_plugin("gaussian_blur")
+    assert plugin is not None
+    assert "#version 330 core" in plugin.glsl_fragment
+
+    # 2. Verify C++ CPU compositor blurs inside active mask & leaves outside pixels untouched
+    frame = np.zeros((120, 160, 3), dtype=np.uint8)
+    frame[50:90, 20:140] = 255
+    frame[60:80, 60:100] = 0
+    masks = [
+        BlurMask(
+            x=0.125,
+            y=0.416,
+            w=0.75,
+            h=0.333,
+            has_blur=True,
+            blur_sigma=10.0,
+            feather=4,
+            opacity=1.0,
+            start_ms=0,
+            end_ms=5000,
+        )
+    ]
+    comp = native_composite_masks_bgr(frame, masks, 1000)
+    assert comp is not None
+    assert int(comp[70, 80, 0]) > 0  # black square center blurred toward white neighbors
+    assert int(comp[10, 10, 0]) == 0  # outside mask untouched
+
+    # 3. Verify real OpenGL 3.3 Core GLSL shader compilation, upload, and FBO render
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+    fmt = QSurfaceFormat()
+    fmt.setVersion(3, 3)
+    fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CompatibilityProfile)
+    ctx = QOpenGLContext()
+    ctx.setFormat(fmt)
+    if not ctx.create():
+        return
+    surf = QOffscreenSurface()
+    surf.setFormat(ctx.format())
+    surf.create()
+    if not ctx.makeCurrent(surf):
+        return
+    try:
+        gl_comp = NativeGLCompositor()
+        try:
+            assert gl_comp.ready is True, gl_comp.last_error
+            custom_frag = """#version 330 core
+in vec2 v_uv;
+out vec4 fragColor;
+uniform sampler2D u_tex;
+void main() { fragColor = vec4(1.0 - texture(u_tex, v_uv).rgb, 1.0); }
+"""
+            assert gl_comp.compile_effect("invert_test", custom_frag) is True
+            assert gl_comp.upload_frame(frame) is True
+            assert gl_comp.render(
+                target_fbo=0, vp_x=0, vp_y=0, vp_w=160, vp_h=120, masks=masks, time_ms=1000
+            ) is True
+        finally:
+            gl_comp.close()
+    finally:
+        ctx.doneCurrent()
+        _ = Qt.WidgetAttribute.WA_DontShowOnScreen

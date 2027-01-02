@@ -17,6 +17,7 @@ from PySide6.QtGui import (
     QColor,
     QDrag,
     QFont,
+    QFontMetrics,
     QIcon,
     QImage,
     QKeySequence,
@@ -26,7 +27,9 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
     QShortcut,
+    QSurfaceFormat,
 )
+from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
@@ -56,11 +59,13 @@ from ..effect_plugins import (
     EffectControlSpec,
     EffectPlugin,
     get_effect_plugin,
+    get_effect_plugins,
     get_mask_param,
     refresh_effect_plugins,
     set_mask_param,
 )
 from ..models import ReviewStatus, SubtitleSegment
+from ..native_bridge import NativeGLCompositor
 from ..pipeline import inspect_video
 from ..tts_sync import TTSResult
 from ..video_editor import (
@@ -180,7 +185,17 @@ class _EffectsLoadWorker(QThread):
         self.loaded.emit(plugins)
 
 
-class _DraggableAssetList(QListWidget):
+class _ClearOnEmptyClickList(QListWidget):
+    """QListWidget that clears selection when clicking empty space below items."""
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self.itemAt(event.position().toPoint()) is None:
+            self.clearSelection()
+            self.setCurrentItem(None)
+        super().mousePressEvent(event)
+
+
+class _DraggableAssetList(_ClearOnEmptyClickList):
     """Project Bin list that drags JSON asset descriptors to the Timeline and accepts OS file drops."""
 
     external_files_dropped = Signal(list)
@@ -253,7 +268,7 @@ class _DraggableAssetList(QListWidget):
         event.ignore()
 
 
-class _DraggableEffectList(QListWidget):
+class _DraggableEffectList(_ClearOnEmptyClickList):
     """Effects list that drags Gaussian Blur onto Monitor masks or Effect Controls."""
 
     def startDrag(self, supportedActions: Qt.DropAction) -> None:  # noqa: N802
@@ -533,12 +548,29 @@ class ScrubNumberControl(QWidget):
         self.setValue(parsed)
 
 
-class _ProgramCanvas(QWidget):
-    """Interactive 16:9 Program Monitor displaying live blurred frames, masks, and subtitle overlay."""
+class _ProgramOverlay(QWidget):
+    """Transparent vector overlay on top of _ProgramCanvas for mask borders and subtitle text."""
+
+    def __init__(self, canvas: _ProgramCanvas) -> None:
+        super().__init__(canvas)
+        self._canvas = canvas
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+    def paintEvent(self, event: Any) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        self._canvas._paint_overlays(painter, self._canvas._video_rect())
+        painter.end()
+
+
+class _ProgramCanvas(QOpenGLWidget):
+    """Interactive 16:9 Program Monitor powered by C++/GLSL mask shaders with CPU fallback."""
 
     interaction_started = Signal()
     mask_changed = Signal(str)
     mask_selected = Signal(str)
+    deselected = Signal()
     text_selected = Signal()
     effect_dropped_on_mask = Signal(str, str)
     text_moved = Signal(float, float)
@@ -552,14 +584,24 @@ class _ProgramCanvas(QWidget):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        fmt = QSurfaceFormat()
+        fmt.setVersion(3, 3)
+        fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CompatibilityProfile)
+        fmt.setSwapInterval(0)
+        self.setFormat(fmt)
+
         self._project = project
         self._p = dict(theme_tokens or {})
         self._frame_bgr: np.ndarray | None = None
+        self._gl_comp: NativeGLCompositor | None = None
+        self._gl_uploaded_frame: np.ndarray | None = None
+        self._gl_compiled_glsl: dict[str, str] = {}
         self._cached_qimg: QImage | None = None
         self._cached_rgb_buf: np.ndarray | None = None
         self._time_ms: int = 0
         self._subtitle_text: str = ""
         self._selected_mask_id: str | None = None
+        self._text_selected: bool = False
         self._draw_mode: bool = False
 
         self._drag_kind: str | None = None  # mask_move | mask_resize | mask_draw | text_move
@@ -567,14 +609,51 @@ class _ProgramCanvas(QWidget):
         self._drag_start_norm: tuple[float, float] = (0.0, 0.0)
         self._orig_rect: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
         self._draw_cur_norm: tuple[float, float] | None = None
+        self._overlay = _ProgramOverlay(self)
 
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
         self.setMinimumHeight(240)
 
+    def resizeEvent(self, event: Any) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._overlay.setGeometry(self.rect())
+        self._overlay.raise_()
+        self._overlay.update()
+
+    def initializeGL(self) -> None:  # noqa: N802
+        if self._gl_comp is not None:
+            self._gl_comp.close()
+        self._gl_comp = NativeGLCompositor()
+        self._gl_uploaded_frame = None
+        self._gl_compiled_glsl.clear()
+        ctx = self.context()
+        if ctx is not None:
+            ctx.aboutToBeDestroyed.connect(self._cleanup_gl)
+        self._sync_plugin_shaders()
+
+    def _cleanup_gl(self) -> None:
+        if self._gl_comp is not None:
+            self._gl_comp.close()
+            self._gl_comp = None
+        self._gl_uploaded_frame = None
+        self._gl_compiled_glsl.clear()
+
+    def _sync_plugin_shaders(self) -> None:
+        if self._gl_comp is None or not self._gl_comp.ready:
+            return
+        for eff_id, plugin in get_effect_plugins().items():
+            if eff_id == "gaussian_blur" or not plugin.glsl_fragment:
+                continue
+            if self._gl_compiled_glsl.get(eff_id) == plugin.glsl_fragment:
+                continue
+            if self._gl_comp.compile_effect(eff_id, plugin.glsl_fragment):
+                self._gl_compiled_glsl[eff_id] = plugin.glsl_fragment
+
     def set_theme_tokens(self, tokens: dict[str, str]) -> None:
         self._p = dict(tokens)
         self.update()
+        self._overlay.update()
 
     def set_draw_mode(self, enabled: bool) -> None:
         self._draw_mode = enabled
@@ -584,11 +663,22 @@ class _ProgramCanvas(QWidget):
 
     def set_selected_mask(self, mask_id: str | None) -> None:
         self._selected_mask_id = mask_id
+        if mask_id is not None:
+            self._text_selected = False
         self.update()
+        self._overlay.update()
+
+    def set_text_selected(self, selected: bool) -> None:
+        self._text_selected = selected
+        if selected:
+            self._selected_mask_id = None
+        self.update()
+        self._overlay.update()
 
     def invalidate_mask_cache(self) -> None:
         self._cached_qimg = None
         self.update()
+        self._overlay.update()
 
     def _rebuild_qimage(self) -> None:
         if self._frame_bgr is None or self._frame_bgr.size == 0:
@@ -609,10 +699,12 @@ class _ProgramCanvas(QWidget):
         )
 
     def set_frame(self, frame_bgr: np.ndarray | None, time_ms: int, subtitle_text: str) -> None:
+        gl_active = self._gl_comp is not None and self._gl_comp.ready
         frame_changed = frame_bgr is not self._frame_bgr or (
-            frame_bgr is not None and time_ms != self._time_ms and any(
-                m.start_ms is not None or m.end_ms is not None for m in self._project.masks
-            )
+            not gl_active
+            and frame_bgr is not None
+            and time_ms != self._time_ms
+            and any(m.start_ms is not None or m.end_ms is not None for m in self._project.masks)
         )
         self._frame_bgr = frame_bgr
         self._time_ms = time_ms
@@ -620,9 +712,11 @@ class _ProgramCanvas(QWidget):
         if frame_bgr is None:
             self._cached_qimg = None
             self._cached_rgb_buf = None
-        elif frame_changed or self._cached_qimg is None:
+            self._gl_uploaded_frame = None
+        elif not gl_active and (frame_changed or self._cached_qimg is None):
             self._rebuild_qimage()
         self.update()
+        self._overlay.update()
 
     def _video_rect(self) -> QRectF:
         w = max(1, self.width())
@@ -654,26 +748,83 @@ class _ProgramCanvas(QWidget):
             mask.h * vr.height(),
         )
 
+    def _subtitle_font_and_lines(self, vr: QRectF) -> tuple[QFont, list[str], float, float]:
+        st = self._project.subtitle_style
+        scale_px = max(11, int(round(st.font_size * (vr.height() / 1080.0))))
+        font = QFont(st.font_family or "Arial")
+        font.setPixelSize(scale_px)
+        font.setBold(True)
+        cx = vr.left() + st.pos_x * vr.width()
+        cy = vr.top() + st.pos_y * vr.height()
+        lines = self._subtitle_text.splitlines() or [self._subtitle_text]
+        return font, lines, cx, cy
+
     def _text_hit_rect(self, vr: QRectF) -> QRectF:
-        cx = vr.left() + self._project.subtitle_style.pos_x * vr.width()
-        cy = vr.top() + self._project.subtitle_style.pos_y * vr.height()
-        bw = min(vr.width() * 0.85, max(180.0, len(self._subtitle_text) * 10.0))
-        bh = max(34.0, self._project.subtitle_style.font_size * (vr.height() / 1080.0) * 1.6)
-        return QRectF(cx - bw / 2.0, cy - bh / 2.0, bw, bh)
+        font, lines, cx, cy = self._subtitle_font_and_lines(vr)
+        fm = QFontMetrics(font)
+        max_w = max((float(fm.horizontalAdvance(ln)) for ln in lines), default=0.0)
+        total_h = float((fm.height() + 2) * len(lines))
+        pad_x, pad_y = 8.0, 5.0
+        return QRectF(cx - max_w / 2.0 - pad_x, cy - total_h / 2.0 - pad_y, max_w + pad_x * 2, total_h + pad_y * 2)
 
-    def paintEvent(self, event: Any) -> None:  # noqa: N802
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    def paintGL(self) -> None:  # noqa: N802
         p = self._p
-        painter.fillRect(self.rect(), QColor(p.get("inner", "#101012")))
-
+        bg_col = QColor(p.get("inner", "#101012"))
         vr = self._video_rect()
-        if self._frame_bgr is not None and self._frame_bgr.size > 0:
-            if self._cached_qimg is None:
-                self._rebuild_qimage()
-            if self._cached_qimg is not None:
-                painter.drawImage(vr, self._cached_qimg)
-        else:
+
+        gl_rendered = False
+        if (
+            self._gl_comp is not None
+            and self._gl_comp.ready
+            and self._frame_bgr is not None
+            and self._frame_bgr.size > 0
+        ):
+            self._sync_plugin_shaders()
+            if self._frame_bgr is not self._gl_uploaded_frame:
+                if self._gl_comp.upload_frame(self._frame_bgr):
+                    self._gl_uploaded_frame = self._frame_bgr
+            if self._gl_uploaded_frame is self._frame_bgr:
+                dpr = max(1.0, float(self.devicePixelRatioF()))
+                fb_w = max(1, int(round(self.width() * dpr)))
+                fb_h = max(1, int(round(self.height() * dpr)))
+                vp_x = int(round(vr.left() * dpr))
+                vp_w = max(1, int(round(vr.width() * dpr)))
+                vp_h = max(1, int(round(vr.height() * dpr)))
+                vp_y = int(round((self.height() - vr.bottom()) * dpr))
+                gl_rendered = self._gl_comp.render(
+                    target_fbo=int(self.defaultFramebufferObject()),
+                    vp_x=vp_x,
+                    vp_y=vp_y,
+                    vp_w=vp_w,
+                    vp_h=vp_h,
+                    masks=self._project.masks,
+                    time_ms=self._time_ms,
+                    bg_rgb=(bg_col.redF(), bg_col.greenF(), bg_col.blueF()),
+                )
+                ctx = self.context()
+                if gl_rendered and ctx is not None:
+                    ctx.functions().glViewport(0, 0, fb_w, fb_h)
+
+        if not gl_rendered:
+            painter = QPainter(self)
+            painter.fillRect(self.rect(), bg_col)
+            if self._frame_bgr is not None and self._frame_bgr.size > 0:
+                if self._cached_qimg is None:
+                    self._rebuild_qimage()
+                if self._cached_qimg is not None:
+                    painter.drawImage(vr, self._cached_qimg)
+            else:
+                painter.fillRect(vr, QColor(p.get("card", "#18181B")))
+                painter.setPen(QColor(p.get("muted", "#85858E")))
+                painter.drawText(
+                    vr,
+                    Qt.AlignmentFlag.AlignCenter,
+                    "Drop Video onto V1 or open a session to preview",
+                )
+            painter.end()
+        elif self._frame_bgr is None or self._frame_bgr.size == 0:
+            painter = QPainter(self)
+            painter.fillRect(self.rect(), bg_col)
             painter.fillRect(vr, QColor(p.get("card", "#18181B")))
             painter.setPen(QColor(p.get("muted", "#85858E")))
             painter.drawText(
@@ -681,26 +832,71 @@ class _ProgramCanvas(QWidget):
                 Qt.AlignmentFlag.AlignCenter,
                 "Drop Video onto V1 or open a session to preview",
             )
+            painter.end()
+        self._overlay.update()
 
+    def _mask_title_rect_px(self, mask: BlurMask, vr: QRectF) -> QRectF:
+        r = self._mask_rect_px(mask, vr)
+        w, h = 144.0, 16.0
+        # Flip below the mask when there isn't enough room above (top-left / top-right corners)
+        y = r.top() - h if r.top() - h >= vr.top() else min(vr.bottom() - h, r.bottom())
+        x = max(vr.left(), min(r.left(), vr.right() - w))
+        return QRectF(x, max(vr.top(), y), w, h)
+
+    def _update_hover_cursor(self, pos: QPointF) -> None:
+        if self._draw_mode:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            return
+        vr = self._video_rect()
+        for m in reversed(self._project.masks):
+            r = self._mask_rect_px(m, vr)
+            for cname, cpt in (
+                ("tl", r.topLeft()),
+                ("tr", r.topRight()),
+                ("bl", r.bottomLeft()),
+                ("br", r.bottomRight()),
+            ):
+                if (pos - cpt).manhattanLength() <= 10:
+                    self.setCursor(
+                        Qt.CursorShape.SizeFDiagCursor
+                        if cname in ("tl", "br")
+                        else Qt.CursorShape.SizeBDiagCursor
+                    )
+                    return
+            if self._mask_title_rect_px(m, vr).contains(pos):
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+                return
+        if self._subtitle_text and self._text_hit_rect(vr).contains(pos):
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            return
+        for m in reversed(self._project.masks):
+            if self._mask_rect_px(m, vr).contains(pos):
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+                return
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+
+    def _paint_overlays(self, painter: QPainter, vr: QRectF) -> None:
+        p = self._p
         accent_col = QColor(p.get("accent", "#E09F3E"))
         idle_col = QColor(p.get("text_2", "#A1A1AA"))
         # Draw mask rectangles & handles
         for m in self._project.masks:
             r = self._mask_rect_px(m, vr)
+            title_r = self._mask_title_rect_px(m, vr)
             is_sel = m.mask_id == self._selected_mask_id
             color = accent_col if m.has_blur else idle_col
             pen = QPen(color, 2.0 if is_sel else 1.2, Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.drawRect(r)
             tag = f"{m.name}{' [Blur]' if m.has_blur else ' [No Effect]'}"
-            painter.fillRect(QRectF(r.left(), max(vr.top(), r.top() - 16), 144, 16), color)
+            painter.fillRect(title_r, color)
             painter.setPen(QColor(p.get("accent_fg", "#121214") if m.has_blur else p.get("primary_fg", "#121214")))
             f_tag = painter.font()
             f_tag.setPointSize(8)
             f_tag.setWeight(QFont.Weight.DemiBold)
             painter.setFont(f_tag)
             painter.drawText(
-                QRectF(r.left() + 4, max(vr.top(), r.top() - 16), 138, 16),
+                QRectF(title_r.left() + 4.0, title_r.top(), 138.0, 16.0),
                 Qt.AlignmentFlag.AlignVCenter,
                 tag,
             )
@@ -721,16 +917,10 @@ class _ProgramCanvas(QWidget):
         # Draw live styled translated subtitle overlay
         if self._subtitle_text and not self._project.track_muted.get("T1", False):
             st = self._project.subtitle_style
-            scale_px = max(11, int(round(st.font_size * (vr.height() / 1080.0))))
-            font = QFont(st.font_family or "Arial")
-            font.setPixelSize(scale_px)
-            font.setBold(True)
-            cx = vr.left() + st.pos_x * vr.width()
-            cy = vr.top() + st.pos_y * vr.height()
+            font, lines, cx, cy = self._subtitle_font_and_lines(vr)
 
             painter.setFont(font)
             fm = painter.fontMetrics()
-            lines = self._subtitle_text.splitlines() or [self._subtitle_text]
             line_h = fm.height() + 2
             total_h = line_h * len(lines)
             y0 = cy - total_h / 2.0 + fm.ascent()
@@ -744,6 +934,11 @@ class _ProgramCanvas(QWidget):
             if out_w > 0.2:
                 painter.strokePath(path, QPen(QColor(st.outline_color), out_w * 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             painter.fillPath(path, QColor(st.fill_color))
+            if self._text_selected:
+                box = path.boundingRect().adjusted(-6.0 - out_w, -4.0 - out_w, 6.0 + out_w, 4.0 + out_w)
+                painter.setPen(QPen(QColor("#3B82F6"), 1.5, Qt.PenStyle.SolidLine))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRect(box)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() != Qt.MouseButton.LeftButton:
@@ -778,14 +973,32 @@ class _ProgramCanvas(QWidget):
                     self.update()
                     return
 
-        # 2) Subtitle text overlay sits above masks visually
+        # 1b) Mask title badge grab takes priority over interior / subtitle overlap
+        for m in reversed(self._project.masks):
+            if self._mask_title_rect_px(m, vr).contains(pos):
+                self.interaction_started.emit()
+                self._selected_mask_id = m.mask_id
+                self._drag_kind = "mask_move"
+                self._drag_start_norm = (nx, ny)
+                self._orig_rect = (m.x, m.y, m.w, m.h)
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                self.mask_selected.emit(m.mask_id)
+                self.update()
+                return
+
+        # 2) Subtitle text overlay sits above mask interiors visually
         if self._subtitle_text and self._text_hit_rect(vr).contains(pos):
             self.interaction_started.emit()
             self._drag_kind = "text_move"
             self._drag_start_norm = (nx, ny)
             st = self._project.subtitle_style
             self._orig_rect = (st.pos_x, st.pos_y, 0.0, 0.0)
+            self._text_selected = True
+            self._selected_mask_id = None
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
             self.text_selected.emit()
+            self.update()
+            self._overlay.update()
             return
 
         # 3) Mask interior move
@@ -797,12 +1010,21 @@ class _ProgramCanvas(QWidget):
                 self._drag_kind = "mask_move"
                 self._drag_start_norm = (nx, ny)
                 self._orig_rect = (m.x, m.y, m.w, m.h)
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
                 self.mask_selected.emit(m.mask_id)
                 self.update()
                 return
 
+        if self._selected_mask_id is not None or self._text_selected:
+            self._selected_mask_id = None
+            self._text_selected = False
+            self.update()
+            self._overlay.update()
+        self.deselected.emit()
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if not self._drag_kind:
+            self._update_hover_cursor(event.position())
             return
         nx, ny = self._to_norm(event.position())
         if self._drag_kind == "mask_draw":
@@ -843,7 +1065,7 @@ class _ProgramCanvas(QWidget):
         self.mask_changed.emit(mask.mask_id)
         self.update()
 
-    def mouseReleaseEvent(self, _event: QMouseEvent) -> None:  # noqa: N802
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if self._drag_kind == "mask_draw" and self._draw_cur_norm is not None:
             sx, sy = self._drag_start_norm
             ex, ey = self._draw_cur_norm
@@ -854,6 +1076,7 @@ class _ProgramCanvas(QWidget):
             self._draw_cur_norm = None
             self.set_draw_mode(False)
         self._drag_kind = None
+        self._update_hover_cursor(event.position())
         self.update()
 
     def dragEnterEvent(self, event: Any) -> None:  # noqa: N802
@@ -891,6 +1114,7 @@ class _TimelineCanvas(QWidget):
     text_layer_selected = Signal()
     audio_layer_selected = Signal(str)
     other_layer_selected = Signal()
+    deselected = Signal()
     delete_mask_requested = Signal(str)
     delete_clip_requested = Signal(str)
     tts_requested = Signal()
@@ -1149,6 +1373,11 @@ class _TimelineCanvas(QWidget):
                         self.other_layer_selected.emit()
                 else:
                     self.other_layer_selected.emit()
+            else:
+                self._selected_mask_id = None
+                self._selected_clip_id = None
+                self.deselected.emit()
+                self.update()
             return
 
         if pos.y() <= self._RULER_H:
@@ -1203,6 +1432,9 @@ class _TimelineCanvas(QWidget):
                 self.update()
                 return
 
+        self._selected_mask_id = None
+        self._selected_clip_id = None
+        self.deselected.emit()
         self._drag_mode = "scrub"
         ms = self._x_to_ms(pos.x())
         self._playhead_ms = ms
@@ -1501,7 +1733,8 @@ class VideoEditorTab(QWidget):
         self._monitor = _ProgramCanvas(self._project, theme_tokens=self._p)
         self._monitor.interaction_started.connect(self._push_undo_snapshot)
         self._monitor.mask_selected.connect(self._on_mask_layer_selected)
-        self._monitor.text_selected.connect(self._on_text_layer_selected)
+        self._monitor.deselected.connect(self._on_selection_cleared)
+        self._monitor.text_selected.connect(lambda: self._on_text_layer_selected(from_monitor=True))
         self._monitor.mask_changed.connect(lambda _id: self._sync_mask_controls())
         self._monitor.effect_dropped_on_mask.connect(self._apply_effect_to_mask)
         self._monitor.text_moved.connect(self._on_canvas_text_moved)
@@ -1591,6 +1824,7 @@ class VideoEditorTab(QWidget):
         self._timeline.external_files_dropped.connect(self._on_external_timeline_drop)
         self._timeline.effect_dropped.connect(self._on_timeline_effect_dropped)
         self._timeline.mask_selected.connect(self._on_mask_layer_selected)
+        self._timeline.deselected.connect(self._on_selection_cleared)
         self._timeline.text_layer_selected.connect(self._on_text_layer_selected)
         self._timeline.audio_layer_selected.connect(self._on_audio_layer_selected)
         self._timeline.other_layer_selected.connect(self._on_other_layer_selected)
@@ -2384,23 +2618,41 @@ class VideoEditorTab(QWidget):
     def _on_mask_layer_selected(self, mask_id: str) -> None:
         self._selected_mask_id = mask_id
         self._active_layer_kind = "mask"
+        self._monitor.set_text_selected(False)
         self._monitor.set_selected_mask(mask_id)
         self._timeline.set_selected_mask(mask_id)
         self._sync_mask_controls()
         self._apply_layer_tab_rules(auto_switch=True)
 
-    def _on_text_layer_selected(self) -> None:
+    def _on_text_layer_selected(self, *, from_monitor: bool = False) -> None:
+        self._selected_mask_id = None
         self._active_layer_kind = "text"
+        self._monitor.set_selected_mask(None)
+        self._timeline.set_selected_mask(None)
+        self._monitor.set_text_selected(from_monitor)
+        self._sync_mask_controls()
         self._apply_layer_tab_rules(auto_switch=True)
 
     def _on_audio_layer_selected(self, clip_id: str) -> None:
         self._selected_audio_clip_id = clip_id
         self._active_layer_kind = "audio"
+        self._monitor.set_text_selected(False)
         self._sync_audio_controls()
         self._apply_layer_tab_rules(auto_switch=True)
 
     def _on_other_layer_selected(self) -> None:
         self._active_layer_kind = None
+        self._monitor.set_text_selected(False)
+        self._apply_layer_tab_rules(auto_switch=False)
+
+    def _on_selection_cleared(self) -> None:
+        self._selected_mask_id = None
+        self._selected_audio_clip_id = None
+        self._active_layer_kind = None
+        self._monitor.set_text_selected(False)
+        self._monitor.set_selected_mask(None)
+        self._timeline.set_selected_mask(None)
+        self._sync_mask_controls()
         self._apply_layer_tab_rules(auto_switch=False)
 
     def _switch_panel(self, idx: int) -> None:
@@ -2975,15 +3227,16 @@ class VideoEditorTab(QWidget):
         idx = self._mask_combo.findData(self._selected_mask_id)
         if idx >= 0:
             self._mask_combo.setCurrentIndex(idx)
-        elif self._project.masks:
-            self._selected_mask_id = self._project.masks[0].mask_id
-            self._mask_combo.setCurrentIndex(0)
+        else:
+            self._mask_combo.setCurrentIndex(-1)
         self._mask_combo.blockSignals(False)
 
         m = next((x for x in self._project.masks if x.mask_id == self._selected_mask_id), None)
         if m is None:
             self._rebuild_mask_control_widgets(None)
-            self._lbl_mask_fx.setText("No masks yet — click + Draw Mask")
+            self._lbl_mask_fx.setText(
+                "No mask selected" if self._project.masks else "No masks yet — click + Draw Mask"
+            )
             return
 
         if not m.has_blur:
