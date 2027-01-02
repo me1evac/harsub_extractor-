@@ -41,3 +41,7 @@ Copy `bin\ffmpeg.exe`, `models\`, `locales\`, `configs\`, and `Plugs-In\` into t
 .\.venv\Scripts\pytest.exe -v
 powershell -ExecutionPolicy Bypass -File .\cpp\check_native.ps1
 ```
+
+## Credits
+
+- **Text-to-Speech**: Built on a fork of [K07VN/capcut-tts-api](https://github.com/K07VN/capcut-tts-api).

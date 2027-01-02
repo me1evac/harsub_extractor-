@@ -1,4 +1,4 @@
-"""Timeline-synced Text-to-Speech integration powered by the bundled capcut_tts_api."""
+"""Timeline-synced Text-to-Speech integration powered by a fork of K07VN/capcut-tts-api (https://github.com/K07VN/capcut-tts-api)."""
 
 from __future__ import annotations
 
